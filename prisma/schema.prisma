@@ -1017,19 +1017,23 @@ model GoogleBusinessProfile {
 }
 
 model GooglePlacesSearch {
-  id         String   @id @default(uuid()) @db.Uuid
-  customerId String   @db.Uuid
-  keyword    String   @db.VarChar(191)
-  category   String?  @db.VarChar(128)
-  location   String?  @db.VarChar(191)
-  totalFound Int      @default(0)
-  status     String   @db.VarChar(32)
-  createdAt  DateTime @default(now())
+  id            String    @id @default(uuid()) @db.Uuid
+  customerId    String    @db.Uuid
+  keyword       String    @db.VarChar(191)
+  category      String?   @db.VarChar(128)
+  location      String?   @db.VarChar(191)
+  totalFound    Int       @default(0)
+  status        String    @db.VarChar(32)
+  externalJobId String?   @db.VarChar(64)
+  errorReason   String?   @db.Text
+  completedAt   DateTime?
+  createdAt     DateTime  @default(now())
 
   customer        Customer                  @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   extractedPlaces GoogleExtractedBusiness[]
 
   @@index([customerId, createdAt])
+  @@index([externalJobId])
 }
 
 model GoogleExtractedBusiness {
@@ -1054,8 +1058,8 @@ model GoogleExtractedBusiness {
   customer Customer            @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   search   GooglePlacesSearch? @relation(fields: [searchId], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
+  @@unique([customerId, placeId])
   @@index([customerId, status, extractedAt])
-  @@index([customerId, placeId])
 }
 
 model InstagramCommentRule {

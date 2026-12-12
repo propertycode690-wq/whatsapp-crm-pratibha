@@ -31,6 +31,14 @@ export interface MetaLeadGenJobData {
   leadgenId: string;
 }
 
+<<<<<<< HEAD
+export interface GooglePlacesSearchJobData {
+  customerId: string;
+  searchId: string;
+  externalJobId: string;
+  extractEmails?: boolean;
+  chargedAmount?: number;
+=======
 export interface MetaWebhookEventJobData {
   eventId: string;
 }
@@ -39,6 +47,7 @@ export interface QueueJobMeta {
   attemptsMade: number;
   maxAttempts: number;
   isFinalAttempt: boolean;
+>>>>>>> 5c8d0df55fba14ea666f10228de1bc867a1a9c10
 }
 
 export interface QueueHandlers {
@@ -48,6 +57,7 @@ export interface QueueHandlers {
   onMetaLeadGenJob?: (data: MetaLeadGenJobData) => Promise<void>;
   onMetaWebhookEventJob?: (data: MetaWebhookEventJobData) => Promise<void>;
   onSheetsSyncJob?: () => Promise<void>;
+  onGoogleSearchJob?: (data: GooglePlacesSearchJobData) => Promise<void>;
 }
 
 let messageQueue: Queue<OutboundMessageJobData> | null = null;
@@ -56,6 +66,7 @@ let automationQueue: Queue<AutomationRunJobData> | null = null;
 let leadIngestQueue: Queue<MetaLeadGenJobData> | null = null;
 let metaWebhookQueue: Queue<MetaWebhookEventJobData> | null = null;
 let sheetsSyncQueue: Queue<Record<string, unknown>> | null = null;
+let googleSearchQueue: Queue<GooglePlacesSearchJobData> | null = null;
 const activeWorkers: Worker[] = [];
 let registeredHandlers: QueueHandlers = {};
 let queueLogger: Logger | null = null;
@@ -186,6 +197,16 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
     },
   });
 
+  googleSearchQueue = new Queue<GooglePlacesSearchJobData>('google-places-search', {
+    connection: queueConn,
+    defaultJobOptions: {
+      attempts: 2,
+      backoff: { type: 'exponential', delay: 3000 },
+      removeOnComplete: { count: 100 },
+      removeOnFail: { count: 200 },
+    },
+  });
+
   const msgWorker = new Worker<OutboundMessageJobData>(
     'message-outbound',
     async (job: Job<OutboundMessageJobData>) => {
@@ -267,12 +288,28 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
     { connection: workerConn }
   );
 
+  const googleSearchWorker = new Worker<GooglePlacesSearchJobData>(
+    'google-places-search',
+    async (job: Job<GooglePlacesSearchJobData>) => {
+      if (registeredHandlers.onGoogleSearchJob) {
+        await registeredHandlers.onGoogleSearchJob(job.data);
+      } else {
+        logger.debug({ jobId: job.id, data: job.data }, 'Processed google-places-search job (no handler registered)');
+      }
+    },
+    { connection: workerConn }
+  );
+
   attachWorkerLifecycleLogging(msgWorker, 'message-outbound', logger);
   attachWorkerLifecycleLogging(campWorker, 'campaign-dispatch', logger);
   attachWorkerLifecycleLogging(autoWorker, 'automation-runner', logger);
   attachWorkerLifecycleLogging(leadIngestWorker, 'lead-ingest', logger);
   attachWorkerLifecycleLogging(metaWebhookWorker, 'meta-webhook-events', logger);
   attachWorkerLifecycleLogging(sheetsSyncWorker, 'sheets-sync', logger);
+<<<<<<< HEAD
+  attachWorkerLifecycleLogging(googleSearchWorker, 'google-places-search', logger);
+  activeWorkers.push(msgWorker, campWorker, autoWorker, leadIngestWorker, sheetsSyncWorker, googleSearchWorker);
+=======
   activeWorkers.push(
     msgWorker,
     campWorker,
@@ -281,6 +318,7 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
     metaWebhookWorker,
     sheetsSyncWorker
   );
+>>>>>>> 5c8d0df55fba14ea666f10228de1bc867a1a9c10
 
   await Promise.all([
     msgWorker.waitUntilReady(),
@@ -289,6 +327,7 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
     leadIngestWorker.waitUntilReady(),
     metaWebhookWorker.waitUntilReady(),
     sheetsSyncWorker.waitUntilReady(),
+    googleSearchWorker.waitUntilReady(),
   ]);
 
   await sheetsSyncQueue.upsertJobScheduler(
@@ -379,6 +418,25 @@ export async function enqueueMetaLeadGenJob(data: MetaLeadGenJobData): Promise<{
   return { queued: false };
 }
 
+<<<<<<< HEAD
+export async function enqueueGoogleSearchJob(data: GooglePlacesSearchJobData): Promise<{ queued: boolean }> {
+  if (googleSearchQueue) {
+    await googleSearchQueue.add('poll-google-search', data, {
+      jobId: `google_search_${data.searchId}`,
+    });
+    return { queued: true };
+  }
+  assertQueueAvailableInProduction('google-places-search');
+  if (registeredHandlers.onGoogleSearchJob) {
+    const handler = registeredHandlers.onGoogleSearchJob;
+    setImmediate(() => {
+      handler(data).catch((err) => {
+        queueLogger?.error({ err, data }, 'In-process Google search job failed');
+      });
+    });
+  }
+  return { queued: false };
+=======
 export async function enqueueMetaWebhookEventJob(
   data: MetaWebhookEventJobData
 ): Promise<{ queued: boolean; inlineFallback: boolean }> {
@@ -399,6 +457,7 @@ export async function enqueueMetaWebhookEventJob(
     return { queued: false, inlineFallback: false };
   }
   return { queued: false, inlineFallback: true };
+>>>>>>> 5c8d0df55fba14ea666f10228de1bc867a1a9c10
 }
 
 export async function shutdownQueues(): Promise<void> {
@@ -410,6 +469,7 @@ export async function shutdownQueues(): Promise<void> {
     leadIngestQueue?.close(),
     metaWebhookQueue?.close(),
     sheetsSyncQueue?.close(),
+    googleSearchQueue?.close(),
   ]);
   activeWorkers.length = 0;
   messageQueue = null;
@@ -418,5 +478,6 @@ export async function shutdownQueues(): Promise<void> {
   leadIngestQueue = null;
   metaWebhookQueue = null;
   sheetsSyncQueue = null;
+  googleSearchQueue = null;
   queueLogger = null;
 }

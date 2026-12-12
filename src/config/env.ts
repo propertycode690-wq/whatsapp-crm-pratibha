@@ -50,6 +50,8 @@ export const envSchema = z.object({
   RAZORPAY_KEY_SECRET: z.string().trim().min(8).optional(),
   RAZORPAY_WEBHOOK_SECRET: z.string().trim().min(8).optional(),
   GOOGLE_PLACES_API_KEY: z.string().trim().min(10).optional(),
+  GOOGLE_SCRAPER_URL: z.string().trim().url().optional(),
+  GOOGLE_SCRAPER_MAX_TIME_SEC: z.coerce.number().int().min(30).max(600).default(180),
 });
 
 export type AppEnv = z.infer<typeof envSchema>;

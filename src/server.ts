@@ -10,6 +10,7 @@ import { AiAgentService } from './modules/ai-agent/aiAgent.service';
 import { AppointmentsService } from './modules/appointments/appointments.service';
 import { AutomationsService } from './modules/automations/automations.service';
 import { CampaignsService } from './modules/campaigns/campaigns.service';
+import { GoogleService } from './modules/google/google.service';
 import { IngestService, normalizePhoneE164 } from './modules/ingest/ingest.service';
 import { IntegrationsService } from './modules/integrations/integrations.service';
 import { PaymentsService } from './modules/payments/payments.service';
@@ -51,6 +52,7 @@ const integrationsService = new IntegrationsService(
   fetch,
   automationsService
 );
+const googleService = new GoogleService(getPrismaClient, env, { walletService });
 const ingestService = new IngestService(getPrismaClient, env, automationsService);
 const webhooksService = new WebhooksService(getPrismaClient, env);
 
@@ -333,6 +335,9 @@ registerQueueHandlers({
   onSheetsSyncJob: async () => {
     await integrationsService.runScheduledGoogleSheetsSync();
   },
+  onGoogleSearchJob: async (data) => {
+    await googleService.processSearchJob(data);
+  },
 });
 
 const app = createApp({
@@ -345,6 +350,7 @@ const app = createApp({
   appointmentsService,
   paymentsService,
   integrationsService,
+  googleService,
   ingestService,
 });
 
