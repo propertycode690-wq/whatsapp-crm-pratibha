@@ -31,14 +31,14 @@ export interface MetaLeadGenJobData {
   leadgenId: string;
 }
 
-<<<<<<< HEAD
 export interface GooglePlacesSearchJobData {
   customerId: string;
   searchId: string;
   externalJobId: string;
   extractEmails?: boolean;
   chargedAmount?: number;
-=======
+}
+
 export interface MetaWebhookEventJobData {
   eventId: string;
 }
@@ -47,7 +47,6 @@ export interface QueueJobMeta {
   attemptsMade: number;
   maxAttempts: number;
   isFinalAttempt: boolean;
->>>>>>> 5c8d0df55fba14ea666f10228de1bc867a1a9c10
 }
 
 export interface QueueHandlers {
@@ -306,19 +305,16 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
   attachWorkerLifecycleLogging(leadIngestWorker, 'lead-ingest', logger);
   attachWorkerLifecycleLogging(metaWebhookWorker, 'meta-webhook-events', logger);
   attachWorkerLifecycleLogging(sheetsSyncWorker, 'sheets-sync', logger);
-<<<<<<< HEAD
   attachWorkerLifecycleLogging(googleSearchWorker, 'google-places-search', logger);
-  activeWorkers.push(msgWorker, campWorker, autoWorker, leadIngestWorker, sheetsSyncWorker, googleSearchWorker);
-=======
   activeWorkers.push(
     msgWorker,
     campWorker,
     autoWorker,
     leadIngestWorker,
     metaWebhookWorker,
-    sheetsSyncWorker
+    sheetsSyncWorker,
+    googleSearchWorker
   );
->>>>>>> 5c8d0df55fba14ea666f10228de1bc867a1a9c10
 
   await Promise.all([
     msgWorker.waitUntilReady(),
@@ -418,7 +414,6 @@ export async function enqueueMetaLeadGenJob(data: MetaLeadGenJobData): Promise<{
   return { queued: false };
 }
 
-<<<<<<< HEAD
 export async function enqueueGoogleSearchJob(data: GooglePlacesSearchJobData): Promise<{ queued: boolean }> {
   if (googleSearchQueue) {
     await googleSearchQueue.add('poll-google-search', data, {
@@ -436,7 +431,8 @@ export async function enqueueGoogleSearchJob(data: GooglePlacesSearchJobData): P
     });
   }
   return { queued: false };
-=======
+}
+
 export async function enqueueMetaWebhookEventJob(
   data: MetaWebhookEventJobData
 ): Promise<{ queued: boolean; inlineFallback: boolean }> {
@@ -457,7 +453,6 @@ export async function enqueueMetaWebhookEventJob(
     return { queued: false, inlineFallback: false };
   }
   return { queued: false, inlineFallback: true };
->>>>>>> 5c8d0df55fba14ea666f10228de1bc867a1a9c10
 }
 
 export async function shutdownQueues(): Promise<void> {

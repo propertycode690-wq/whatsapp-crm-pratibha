@@ -652,7 +652,6 @@ export class WalletService {
     });
   }
 
-<<<<<<< HEAD
   /**
    * Idempotently refunds a previously deducted LeadFinder_Search charge when
    * an async scraper job fails or times out.
@@ -708,7 +707,35 @@ export class WalletService {
         0,
         Number((Number(customer.monthlySpend ?? 0) - refundAmount).toFixed(4))
       );
-=======
+
+      await tx.customer.update({
+        where: { id: input.customerId },
+        data: {
+          walletBalance: nextBalance.toFixed(4),
+          monthlySpend: nextMonthlySpend.toFixed(4),
+        },
+      });
+
+      await tx.walletTransaction.create({
+        data: {
+          customerId: input.customerId,
+          type: 'Credit',
+          category: 'LeadFinder_Search',
+          quantity: 1,
+          unitPrice: refundAmount.toFixed(4),
+          amount: refundAmount.toFixed(4),
+          balanceAfter: nextBalance.toFixed(4),
+          status: 'Success',
+          paymentMethod: 'System Refund',
+          gatewayReference,
+          note: input.note ?? `Refund for failed Google Scraper search ${input.searchId}`,
+        },
+      });
+
+      return { ok: true, idempotent: false, balanceAfter: nextBalance };
+    });
+  }
+
   async refundMessageDeduction(
     input: RefundMessageDeductionInput
   ): Promise<RefundMessageDeductionResult> {
@@ -775,7 +802,6 @@ export class WalletService {
       const currentMonthlySpend = Number(lockedCustomer.monthlySpend ?? 0);
       const nextBalance = Number((currentBalance + amount).toFixed(4));
       const nextMonthlySpend = Number(Math.max(0, currentMonthlySpend - amount).toFixed(4));
->>>>>>> 5c8d0df55fba14ea666f10228de1bc867a1a9c10
 
       await tx.customer.update({
         where: { id: input.customerId },
@@ -788,22 +814,6 @@ export class WalletService {
       await tx.walletTransaction.create({
         data: {
           customerId: input.customerId,
-<<<<<<< HEAD
-          type: 'Credit',
-          category: 'LeadFinder_Search',
-          quantity: 1,
-          unitPrice: refundAmount.toFixed(4),
-          amount: refundAmount.toFixed(4),
-          balanceAfter: nextBalance.toFixed(4),
-          status: 'Success',
-          paymentMethod: 'System Refund',
-          gatewayReference,
-          note: input.note ?? `Refund for failed Google Scraper search ${input.searchId}`,
-        },
-      });
-
-      return { ok: true, idempotent: false, balanceAfter: nextBalance };
-=======
           campaignId: input.campaignId ?? null,
           type: 'Credit',
           category: input.category ?? null,
@@ -822,7 +832,6 @@ export class WalletService {
         refunded: amount,
         balanceAfter: nextBalance,
       };
->>>>>>> 5c8d0df55fba14ea666f10228de1bc867a1a9c10
     });
   }
 }
