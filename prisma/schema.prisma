@@ -1,0 +1,1236 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// ENUMS (Preserving all 6 frontend role identifiers & verified domain states)
+// ============================================================================
+
+enum RoleCode {
+  SUPER_ADMIN
+  ADMIN
+  CUSTOMER_ADMIN
+  AGENT
+  CUSTOMER_SUPPORT
+  SUPPORT
+}
+
+enum DashboardTier {
+  SUPER_ADMIN
+  CUSTOMER_ADMIN
+  AGENT
+}
+
+enum PlanTier {
+  Starter
+  Growth
+  Pro
+  Enterprise
+}
+
+enum CustomerStatus {
+  Active
+  Inactive
+  Suspended
+}
+
+enum UserStatus {
+  Active
+  Inactive
+}
+
+enum LeadStage {
+  New
+  Qualified
+  Follow_up
+  Converted
+  Lost
+}
+
+enum ConsentStatus {
+  Opted_In
+  Consent_Pending
+  Opted_Out
+}
+
+enum ChannelType {
+  WhatsApp
+  Telegram
+}
+
+enum ChannelStatus {
+  connected
+  disconnected
+  connecting
+}
+
+enum MessageSenderType {
+  Customer
+  Agent
+  AI
+  System
+}
+
+enum MessageType {
+  text
+  template
+  image
+  document
+  note
+}
+
+enum MessageStatus {
+  queued
+  sent
+  delivered
+  read
+  failed
+}
+
+enum TemplateCategory {
+  Marketing
+  Utility
+  Authentication
+}
+
+enum TemplateStatus {
+  Draft
+  Pending
+  Approved
+  Rejected
+}
+
+enum CampaignType {
+  Bulk
+  Manual
+}
+
+enum CampaignStatus {
+  Draft
+  Scheduled
+  Running
+  Paused
+  Completed
+  Cancelled
+}
+
+enum RecipientStatus {
+  Pending
+  Sent
+  Delivered
+  Read
+  Failed
+}
+
+enum AutomationTriggerType {
+  SCHEDULE_ANNUAL
+  EVENT_RELATIVE
+  SCHEDULE_ONCE
+  EXTERNAL_EVENT
+  SCHEDULE_RECURRING
+}
+
+enum AutomationStatus {
+  Draft
+  Active
+  Paused
+  Disabled
+}
+
+enum ExecutionStatus {
+  Success
+  Failed
+  Skipped
+}
+
+enum AppointmentStatus {
+  Scheduled
+  Confirmed
+  Completed
+  Missed
+  Rescheduled
+  Cancelled
+}
+
+enum InvoiceStatus {
+  Overdue
+  Pending
+  Partially_Paid
+  Paid
+}
+
+enum PricingCategory {
+  Marketing
+  Utility
+  Authentication
+  Service
+  AI_Chat
+  LeadFinder_Search
+}
+
+enum WalletTransactionType {
+  Recharge
+  Deduction
+  Debit
+  Credit
+  Hold
+  Release
+}
+
+enum WalletTransactionStatus {
+  Success
+  Failed
+  Held
+  Released
+}
+
+// ============================================================================
+// CORE TENANCY, RBAC, AUTH & AUDIT
+// ============================================================================
+
+model Customer {
+  id                    String         @id @default(uuid()) @db.Uuid
+  workspaceCode         String         @unique @db.VarChar(64)
+  companyName           String         @db.VarChar(191)
+  contactPerson         String         @db.VarChar(191)
+  email                 String         @db.VarChar(191)
+  adminEmail            String?        @db.VarChar(191)
+  phone                 String         @db.VarChar(32)
+  whatsappNumber        String?        @db.VarChar(32)
+  assignedSoftware      String?        @db.VarChar(128)
+  planTier              PlanTier       @default(Starter)
+  status                CustomerStatus @default(Active)
+  industry              String?        @db.VarChar(128)
+  country               String?        @db.VarChar(64)
+  activeSeats           Int            @default(1)
+  monthlyQuota          Int            @default(1000)
+  walletBalance         Decimal        @default(0.0000) @db.Decimal(12, 4)
+  reservedBalance       Decimal        @default(0.0000) @db.Decimal(12, 4)
+  monthlySpend          Decimal        @default(0.0000) @db.Decimal(12, 4)
+  autoRechargeEnabled   Boolean        @default(false)
+  autoRechargeThreshold Decimal        @default(100.0000) @db.Decimal(12, 4)
+  autoRechargeAmount    Decimal        @default(250.0000) @db.Decimal(12, 4)
+  monthlySpendCap       Decimal        @default(1000.0000) @db.Decimal(12, 4)
+  autoPauseOnZero       Boolean        @default(true)
+  resellingConfig       Json?
+  brandingConfig        Json?
+  createdAt             DateTime       @default(now())
+  updatedAt             DateTime       @updatedAt
+  deletedAt             DateTime?
+
+  users                 User[]
+  leads                 Lead[]
+  leadNotes             LeadNote[]
+  contacts              Contact[]
+  contactOrders         ContactOrder[]
+  channelAccounts       ChannelAccount[]
+  conversations         Conversation[]
+  messages              Message[]
+  whatsappTemplates     WhatsAppTemplate[]
+  audienceGroups        AudienceGroup[]
+  audienceContacts      AudienceContact[]
+  campaigns             Campaign[]
+  campaignRecipients    CampaignRecipient[]
+  automations           Automation[]
+  automationExecutions  AutomationExecution[]
+  festivalCampaigns     FestivalCampaign[]
+  appointments          Appointment[]
+  paymentInvoices       PaymentInvoice[]
+  paymentReminderRule   PaymentReminderRule?
+  aiAgentConfig         AiAgentConfig?
+  aiKnowledgeItems      AiKnowledgeItem[]
+  aiActivityLogs        AiActivityLog[]
+  walletTransactions    WalletTransaction[]
+  leadSources           LeadSource[]
+  metaAdsWorkspace      MetaAdsWorkspace?
+  externalIntegrations  ExternalIntegration[]
+  externalSyncLogs      ExternalSyncLog[]
+  googleBusinessProfile GoogleBusinessProfile?
+  googlePlacesSearches  GooglePlacesSearch[]
+  googleExtractedPlaces GoogleExtractedBusiness[]
+  instagramCommentRules InstagramCommentRule[]
+  instagramCommentLogs  InstagramCommentLog[]
+  notifications           Notification[]
+  auditLogs               AuditLog[]
+  importExportJobs        ImportExportJob[]
+  scheduledAutomationJobs ScheduledAutomationJob[]
+  workspaceApiKeys        WorkspaceApiKey[]
+  inboundEventReceipts    InboundEventReceipt[]
+
+  @@index([status, deletedAt])
+}
+
+model Role {
+  id            String        @id @default(uuid()) @db.Uuid
+  code          RoleCode      @unique
+  dashboardTier DashboardTier
+  name          String        @db.VarChar(64)
+  description   String?       @db.VarChar(255)
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  users           User[]
+  rolePermissions RolePermission[]
+}
+
+model Permission {
+  id          String   @id @default(uuid()) @db.Uuid
+  module      String   @db.VarChar(64)
+  action      String   @db.VarChar(64)
+  description String?  @db.VarChar(255)
+  createdAt   DateTime @default(now())
+
+  rolePermissions RolePermission[]
+
+  @@unique([module, action])
+}
+
+model RolePermission {
+  id           String   @id @default(uuid()) @db.Uuid
+  roleId       String   @db.Uuid
+  permissionId String   @db.Uuid
+  createdAt    DateTime @default(now())
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([roleId, permissionId])
+}
+
+model User {
+  id             String     @id @default(uuid()) @db.Uuid
+  customerId     String?    @db.Uuid
+  roleId         String     @db.Uuid
+  name           String     @db.VarChar(191)
+  email          String     @unique @db.VarChar(191)
+  passwordHash   String     @db.VarChar(255)
+  status         UserStatus @default(Active)
+  country        String?    @db.VarChar(64)
+  presenceStatus String?    @db.VarChar(32)
+  lastLoginAt    DateTime?
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+  deletedAt      DateTime?
+
+  customer              Customer?           @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  role                  Role                @relation(fields: [roleId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  refreshTokens         RefreshToken[]
+  assignedLeads         Lead[]              @relation("LeadAssignedUser")
+  createdLeads          Lead[]              @relation("LeadCreatedByUser")
+  leadNotes             LeadNote[]
+  assignedContacts      Contact[]           @relation("ContactAssignedUser")
+  assignedConversations Conversation[]      @relation("ConversationAssignedUser")
+  sentMessages          Message[]
+  walletActions         WalletTransaction[] @relation("WalletActorUser")
+  notifications         Notification[]
+  auditLogs             AuditLog[]
+  importExportJobs      ImportExportJob[]
+
+  @@index([customerId, status, deletedAt])
+  @@index([roleId])
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  tokenHash String    @unique @db.VarChar(191)
+  familyId  String    @db.Uuid
+  expiresAt DateTime
+  revokedAt DateTime?
+  ipAddress String?   @db.VarChar(64)
+  userAgent String?   @db.VarChar(255)
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([userId, familyId])
+  @@index([expiresAt])
+}
+
+model AuditLog {
+  id           String   @id @default(uuid()) @db.Uuid
+  customerId   String?  @db.Uuid
+  actorUserId  String   @db.Uuid
+  action       String   @db.VarChar(128)
+  resourceType String   @db.VarChar(64)
+  resourceId   String?  @db.VarChar(64)
+  ipAddress    String?  @db.VarChar(64)
+  userAgent    String?  @db.VarChar(255)
+  beforeState  Json?
+  afterState   Json?
+  createdAt    DateTime @default(now())
+
+  customer  Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  actorUser User      @relation(fields: [actorUserId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([customerId, createdAt])
+  @@index([actorUserId, createdAt])
+}
+
+// ============================================================================
+// CRM CORE (LEADS & CONTACTS)
+// ============================================================================
+
+model Lead {
+  id                   String        @id @default(uuid()) @db.Uuid
+  customerId           String?       @db.Uuid
+  assignedTo           String?       @db.Uuid
+  createdByUserId      String?       @db.Uuid
+  leadSourceId         String?       @db.Uuid
+  legacyCode           Int?
+  companyName          String?       @db.VarChar(191)
+  name                 String        @db.VarChar(191)
+  phone                String        @db.VarChar(32)
+  phoneNormalized      String?       @db.VarChar(32)
+  email                String?       @db.VarChar(191)
+  country              String?       @db.VarChar(64)
+  interestedCountry    String?       @db.VarChar(64)
+  consentStatus        ConsentStatus @default(Consent_Pending)
+  consentDate          DateTime?
+  source               String        @db.VarChar(64)
+  externalLeadId       String?       @db.VarChar(128)
+  externalCampaignId   String?       @db.VarChar(128)
+  externalCampaignName String?       @db.VarChar(191)
+  externalAdId         String?       @db.VarChar(128)
+  externalFormId       String?       @db.VarChar(128)
+  attributionMeta      Json?
+  stage                LeadStage     @default(New)
+  lastConversationAt   DateTime?
+  nextFollowupAt       DateTime?
+  createdAt            DateTime      @default(now())
+  updatedAt            DateTime      @updatedAt
+  deletedAt            DateTime?
+
+  customer      Customer?      @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  assignedUser  User?          @relation("LeadAssignedUser", fields: [assignedTo], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  createdByUser User?          @relation("LeadCreatedByUser", fields: [createdByUserId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  leadSource    LeadSource?    @relation(fields: [leadSourceId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  notes         LeadNote[]
+  contacts      Contact[]
+  conversations Conversation[]
+
+  @@index([customerId, phone])
+  @@index([customerId, email])
+  @@index([customerId, stage, deletedAt])
+  @@index([customerId, assignedTo])
+  @@index([phoneNormalized, deletedAt])
+  @@index([createdByUserId])
+  @@index([createdAt])
+  @@index([externalCampaignId])
+}
+
+model LeadNote {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String?  @db.Uuid
+  leadId     String   @db.Uuid
+  userId     String   @db.Uuid
+  content    String   @db.Text
+  createdAt  DateTime @default(now())
+
+  customer Customer? @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  lead     Lead      @relation(fields: [leadId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  user     User      @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([customerId, leadId, createdAt])
+}
+
+model Contact {
+  id              String        @id @default(uuid()) @db.Uuid
+  customerId      String        @db.Uuid
+  leadId          String?       @db.Uuid
+  assignedTo      String?       @db.Uuid
+  companyName     String?       @db.VarChar(191)
+  name            String        @db.VarChar(191)
+  phone           String        @db.VarChar(32)
+  email           String?       @db.VarChar(191)
+  channel         String        @default("WhatsApp") @db.VarChar(32)
+  source          String?       @db.VarChar(64)
+  label           String?       @db.VarChar(64)
+  consentStatus   ConsentStatus @default(Consent_Pending)
+  dateOfBirth     DateTime?
+  lastContactedAt DateTime?
+  customerSince   DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  deletedAt       DateTime?
+
+  customer        Customer         @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  lead            Lead?            @relation(fields: [leadId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  assignedUser    User?            @relation("ContactAssignedUser", fields: [assignedTo], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  orders          ContactOrder[]
+  appointments    Appointment[]
+  paymentInvoices PaymentInvoice[]
+  scheduledJobs   ScheduledAutomationJob[]
+
+  @@index([customerId, phone])
+  @@index([customerId, email])
+  @@index([customerId, deletedAt])
+}
+
+model ContactOrder {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String   @db.Uuid
+  contactId  String   @db.Uuid
+  item       String   @db.VarChar(191)
+  amount     Decimal  @db.Decimal(12, 4)
+  orderDate  DateTime
+  status     String   @db.VarChar(64)
+  createdAt  DateTime @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  contact  Contact  @relation(fields: [contactId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([customerId, contactId])
+}
+
+// ============================================================================
+// WHATSAPP CHANNELS, CONVERSATIONS, MESSAGES & TEMPLATES
+// ============================================================================
+
+model ChannelAccount {
+  id                   String        @id @default(uuid()) @db.Uuid
+  customerId           String        @db.Uuid
+  channelType          ChannelType
+  businessName         String        @db.VarChar(191)
+  phoneOrUsername      String        @db.VarChar(64)
+  wabaId               String?       @db.VarChar(64)
+  phoneNumberId        String?       @db.VarChar(64)
+  metaUserId           String?       @db.VarChar(64)
+  businessPortfolioId  String?       @db.VarChar(64)
+  tokenType            String?       @db.VarChar(32)
+  tokenExpiresAt       DateTime?
+  grantedScopes        Json?
+  webhookSubscribed    Boolean       @default(false)
+  accessTokenEncrypted String?       @db.Text
+  botTokenEncrypted    String?       @db.Text
+  status               ChannelStatus @default(disconnected)
+  qualityRating        String?       @db.VarChar(32)
+  messagingLimit       String?       @db.VarChar(64)
+  lastSyncedAt         DateTime?
+  createdAt            DateTime      @default(now())
+  updatedAt            DateTime      @updatedAt
+
+  customer      Customer       @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  conversations Conversation[]
+
+  @@index([customerId, channelType])
+  @@index([customerId, phoneNumberId])
+  @@index([phoneNumberId, status])
+  @@index([wabaId])
+}
+
+model Conversation {
+  id                 String      @id @default(uuid()) @db.Uuid
+  customerId         String      @db.Uuid
+  channelAccountId   String      @db.Uuid
+  leadId             String?     @db.Uuid
+  assignedTo         String?     @db.Uuid
+  channel            ChannelType
+  externalContactId  String      @db.VarChar(64)
+  tags               Json?
+  optedOut           Boolean     @default(false)
+  aiPaused           Boolean     @default(false)
+  unreadCount        Int         @default(0)
+  lastInboundAt      DateTime?
+  lastMessagePreview String?     @db.VarChar(255)
+  lastMessageAt      DateTime?
+  createdAt          DateTime    @default(now())
+  updatedAt          DateTime    @updatedAt
+
+  customer       Customer       @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  channelAccount ChannelAccount @relation(fields: [channelAccountId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  lead           Lead?          @relation(fields: [leadId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  assignedUser   User?          @relation("ConversationAssignedUser", fields: [assignedTo], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  messages       Message[]
+
+  @@unique([customerId, channel, externalContactId])
+  @@index([customerId, assignedTo, lastMessageAt])
+}
+
+model Message {
+  id                String            @id @default(uuid()) @db.Uuid
+  customerId        String            @db.Uuid
+  conversationId    String            @db.Uuid
+  senderUserId      String?           @db.Uuid
+  senderType        MessageSenderType
+  externalMessageId String?           @unique @db.VarChar(191)
+  messageType       MessageType       @default(text)
+  body              String            @db.Text
+  mediaUrl          String?           @db.VarChar(512)
+  mediaMimeType     String?           @db.VarChar(64)
+  status            MessageStatus     @default(queued)
+  errorReason       String?           @db.VarChar(255)
+  isInternalNote    Boolean           @default(false)
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  customer     Customer     @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  senderUser   User?        @relation(fields: [senderUserId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@index([customerId, conversationId, createdAt])
+}
+
+model WhatsAppTemplate {
+  id              String           @id @default(uuid()) @db.Uuid
+  customerId      String           @db.Uuid
+  metaTemplateId  String?          @db.VarChar(64)
+  name            String           @db.VarChar(128)
+  title           String           @db.VarChar(191)
+  category        TemplateCategory
+  language        String           @db.VarChar(32)
+  status          TemplateStatus   @default(Draft)
+  header          Json?
+  body            String           @db.Text
+  footer          String?          @db.VarChar(128)
+  variables       Json?
+  buttons         Json?
+  rejectionReason String?          @db.VarChar(255)
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  deletedAt       DateTime?
+
+  customer          Customer           @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  campaigns         Campaign[]
+  automations       Automation[]
+  festivalCampaigns FestivalCampaign[]
+
+  @@unique([customerId, name, language])
+  @@index([customerId, status, deletedAt])
+}
+
+// ============================================================================
+// AUDIENCES, CAMPAIGNS & AUTOMATIONS
+// ============================================================================
+
+model AudienceGroup {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String   @db.Uuid
+  name       String   @db.VarChar(128)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  customer Customer          @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  contacts AudienceContact[]
+
+  @@unique([customerId, name])
+}
+
+model AudienceContact {
+  id           String   @id @default(uuid()) @db.Uuid
+  customerId   String   @db.Uuid
+  groupId      String?  @db.Uuid
+  name         String   @db.VarChar(191)
+  phone        String   @db.VarChar(32)
+  dob          String?  @db.VarChar(32)
+  email        String?  @db.VarChar(191)
+  city         String?  @db.VarChar(64)
+  importSource String   @default("MANUAL") @db.VarChar(32)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  customer           Customer            @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  group              AudienceGroup?      @relation(fields: [groupId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  campaignRecipients CampaignRecipient[]
+
+  @@unique([customerId, phone])
+  @@index([customerId, groupId])
+}
+
+model Campaign {
+  id                String         @id @default(uuid()) @db.Uuid
+  customerId        String         @db.Uuid
+  templateId        String?        @db.Uuid
+  channel           ChannelType    @default(WhatsApp)
+  name              String         @db.VarChar(191)
+  description       String?        @db.Text
+  type              CampaignType   @default(Bulk)
+  status            CampaignStatus @default(Draft)
+  templateSnapshot  Json?
+  variableMappings  Json?
+  audienceSource    String         @db.VarChar(32)
+  audienceGroupName String?        @db.VarChar(128)
+  totalRecipients   Int            @default(0)
+  stats             Json?
+  scheduledFor      DateTime?
+  timezone          String?        @db.VarChar(64)
+  completedAt       DateTime?
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+  deletedAt         DateTime?
+
+  customer           Customer            @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  template           WhatsAppTemplate?   @relation(fields: [templateId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  recipients         CampaignRecipient[]
+  walletTransactions WalletTransaction[]
+
+  @@index([customerId, status, deletedAt])
+}
+
+model CampaignRecipient {
+  id                String          @id @default(uuid()) @db.Uuid
+  customerId        String          @db.Uuid
+  campaignId        String          @db.Uuid
+  audienceContactId String?         @db.Uuid
+  name              String          @db.VarChar(191)
+  phone             String          @db.VarChar(32)
+  status            RecipientStatus @default(Pending)
+  externalMessageId String?         @db.VarChar(191)
+  errorReason       String?         @db.VarChar(255)
+  sentAt            DateTime?
+  deliveredAt       DateTime?
+  readAt            DateTime?
+
+  customer        Customer         @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  campaign        Campaign         @relation(fields: [campaignId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  audienceContact AudienceContact? @relation(fields: [audienceContactId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@index([customerId, campaignId, status])
+  @@index([externalMessageId])
+}
+
+model Automation {
+  id               String                @id @default(uuid()) @db.Uuid
+  customerId       String                @db.Uuid
+  templateId       String?               @db.Uuid
+  name             String                @db.VarChar(191)
+  description      String?               @db.Text
+  type             String                @db.VarChar(64)
+  triggerType      AutomationTriggerType
+  quietHours       Json?
+  conditions       Json?
+  audienceConfig   Json?
+  variableMappings Json?
+  schedule         Json?
+  status           AutomationStatus      @default(Draft)
+  stats            Json?
+  createdAt        DateTime              @default(now())
+  updatedAt        DateTime              @updatedAt
+  deletedAt        DateTime?
+
+  customer   Customer              @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  template   WhatsAppTemplate?     @relation(fields: [templateId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  executions AutomationExecution[]
+  scheduledJobs ScheduledAutomationJob[]
+
+  @@index([customerId, status, deletedAt])
+}
+
+model AutomationExecution {
+  id             String          @id @default(uuid()) @db.Uuid
+  customerId     String          @db.Uuid
+  automationId   String          @db.Uuid
+  recipientName  String          @db.VarChar(191)
+  recipientPhone String          @db.VarChar(32)
+  status         ExecutionStatus
+  reason         String?         @db.VarChar(255)
+  duplicateKey   String?         @db.VarChar(191)
+  isTest         Boolean         @default(false)
+  executedAt     DateTime        @default(now())
+
+  customer   Customer   @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  automation Automation @relation(fields: [automationId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([customerId, duplicateKey])
+  @@index([customerId, automationId, executedAt])
+}
+
+model FestivalCampaign {
+  id              String         @id @default(uuid()) @db.Uuid
+  customerId      String         @db.Uuid
+  templateId      String?        @db.Uuid
+  name            String         @db.VarChar(191)
+  festivalKey     String         @db.VarChar(64)
+  year            Int
+  celebrationDate DateTime
+  audienceGroup   String?        @db.VarChar(128)
+  status          CampaignStatus @default(Draft)
+  stats           Json?
+  sentAt          DateTime?
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+
+  customer Customer          @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  template WhatsAppTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@index([customerId, year])
+}
+
+model Appointment {
+  id                    String            @id @default(uuid()) @db.Uuid
+  customerId            String            @db.Uuid
+  contactId             String?           @db.Uuid
+  externalAppointmentId String?           @db.VarChar(128)
+  customerName          String            @db.VarChar(191)
+  phone                 String            @db.VarChar(32)
+  appointmentType       String            @db.VarChar(128)
+  counselorName         String?           @db.VarChar(191)
+  scheduledDate         String            @db.VarChar(32)
+  scheduledTime         String            @db.VarChar(32)
+  timezone              String?           @db.VarChar(64)
+  status                AppointmentStatus @default(Scheduled)
+  source                String            @db.VarChar(64)
+  reminderStatus        String?           @db.VarChar(64)
+  remindersSent         Int               @default(0)
+  notes                 String?           @db.Text
+  createdAt             DateTime          @default(now())
+  updatedAt             DateTime          @updatedAt
+
+  customer      Customer                 @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  contact       Contact?                 @relation(fields: [contactId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  scheduledJobs ScheduledAutomationJob[]
+
+  @@index([customerId, status, scheduledDate])
+  @@index([customerId, externalAppointmentId])
+}
+
+model PaymentInvoice {
+  id                String        @id @default(uuid()) @db.Uuid
+  customerId        String        @db.Uuid
+  contactId         String?       @db.Uuid
+  invoiceNumber     String        @db.VarChar(64)
+  clientName        String        @db.VarChar(191)
+  phone             String        @db.VarChar(32)
+  email             String?       @db.VarChar(191)
+  totalAmount       Decimal       @db.Decimal(12, 4)
+  paidAmount        Decimal       @default(0.0000) @db.Decimal(12, 4)
+  outstandingAmount Decimal       @db.Decimal(12, 4)
+  currency          String        @default("USD") @db.VarChar(16)
+  dueDate           DateTime
+  status            InvoiceStatus @default(Pending)
+  sourceId          String?       @db.VarChar(64)
+  reminderStatus    String?       @db.VarChar(64)
+  reminderCount     Int           @default(0)
+  items             Json?
+  paymentsHistory   Json?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  customer      Customer                 @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  contact       Contact?                 @relation(fields: [contactId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  scheduledJobs ScheduledAutomationJob[]
+
+  @@unique([customerId, invoiceNumber])
+  @@index([customerId, status, dueDate])
+}
+
+model PaymentReminderRule {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String   @unique @db.Uuid
+  rules      Json
+  updatedAt  DateTime @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+}
+
+// ============================================================================
+// WALLET & PRICING (IMMUTABLE LEDGER)
+// ============================================================================
+
+model MessagePricing {
+  category    PricingCategory @id
+  unitPrice   Decimal         @db.Decimal(10, 4)
+  description String          @db.VarChar(255)
+  updatedAt   DateTime        @updatedAt
+
+  walletTransactions WalletTransaction[]
+}
+
+model WalletTransaction {
+  id               String                  @id @default(uuid()) @db.Uuid
+  customerId       String                  @db.Uuid
+  actorUserId      String?                 @db.Uuid
+  campaignId       String?                 @db.Uuid
+  type             WalletTransactionType
+  category         PricingCategory?
+  quantity         Int                     @default(1)
+  unitPrice        Decimal?                @db.Decimal(10, 4)
+  amount           Decimal                 @db.Decimal(12, 4)
+  balanceAfter     Decimal                 @db.Decimal(12, 4)
+  status           WalletTransactionStatus
+  paymentMethod    String?                 @db.VarChar(64)
+  gatewayReference String?                 @unique @db.VarChar(191)
+  invoiceNumber    String?                 @db.VarChar(64)
+  note             String?                 @db.VarChar(255)
+  createdAt        DateTime                @default(now())
+
+  customer  Customer        @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  actorUser User?           @relation("WalletActorUser", fields: [actorUserId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  campaign  Campaign?       @relation(fields: [campaignId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  pricing   MessagePricing? @relation(fields: [category], references: [category], onDelete: SetNull, onUpdate: Cascade)
+
+  @@index([customerId, createdAt])
+  @@index([customerId, type, status])
+}
+
+// ============================================================================
+// AI SALES AGENT, INTEGRATIONS, NOTIFICATIONS & JOBS
+// ============================================================================
+
+model AiAgentConfig {
+  id                           String   @id @default(uuid()) @db.Uuid
+  customerId                   String   @unique @db.Uuid
+  agentEnabled                 Boolean  @default(false)
+  automationEnabled            Boolean  @default(false)
+  selectedProvider             String   @default("chatgpt") @db.VarChar(32)
+  autoFallbackEnabled          Boolean  @default(true)
+  fallbackProvider             String?  @db.VarChar(32)
+  monthlySpendCapUsd           Decimal  @default(50.0000) @db.Decimal(12, 4)
+  providerCredentialsEncrypted Json?
+  systemInstructions           String?  @db.Text
+  settings                     Json?
+  updatedAt                    DateTime @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+}
+
+model AiKnowledgeItem {
+  id         String    @id @default(uuid()) @db.Uuid
+  customerId String    @db.Uuid
+  type       String    @db.VarChar(32)
+  title      String    @db.VarChar(191)
+  content    String    @db.Text
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+  deletedAt  DateTime?
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([customerId, deletedAt])
+}
+
+model AiActivityLog {
+  id             String   @id @default(uuid()) @db.Uuid
+  customerId     String   @db.Uuid
+  conversationId String?  @db.Uuid
+  provider       String   @db.VarChar(32)
+  activityType   String   @db.VarChar(64)
+  details        String   @db.Text
+  status         String   @db.VarChar(32)
+  tokenCostUsd   Decimal? @db.Decimal(10, 4)
+  createdAt      DateTime @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([customerId, createdAt])
+}
+
+model LeadSource {
+  id                   String    @id @default(uuid()) @db.Uuid
+  customerId           String    @db.Uuid
+  sourceKey            String    @db.VarChar(64)
+  name                 String    @db.VarChar(128)
+  connected            Boolean   @default(false)
+  enabled              Boolean   @default(false)
+  externalAccountId    String?   @db.VarChar(128)
+  tokenExpiresAt       DateTime?
+  metadata             Json?
+  receivedCount        Int       @default(0)
+  lastSyncAt           DateTime?
+  lastTestStatus       String?   @db.VarChar(64)
+  credentialsEncrypted Json?
+  fieldMapping         Json?
+  updatedAt            DateTime  @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  leads    Lead[]
+
+  @@unique([customerId, sourceKey])
+  @@index([sourceKey, externalAccountId])
+}
+
+model MetaAdsWorkspace {
+  id                 String   @id @default(uuid()) @db.Uuid
+  customerId         String   @unique @db.Uuid
+  connected          Boolean  @default(false)
+  adAccountId        String?  @db.VarChar(64)
+  pageName           String?  @db.VarChar(191)
+  dailySpendCap      Decimal? @db.Decimal(12, 4)
+  conversionFeedback Boolean  @default(false)
+  campaignsSnapshot  Json?
+  updatedAt          DateTime @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+}
+
+model ExternalIntegration {
+  id              String    @id @default(uuid()) @db.Uuid
+  customerId      String    @db.Uuid
+  softwareName    String    @db.VarChar(128)
+  category        String    @db.VarChar(64)
+  apiEndpoint     String    @db.VarChar(255)
+  authType        String    @db.VarChar(32)
+  apiKeyEncrypted String?   @db.Text
+  connected       Boolean   @default(false)
+  enabled         Boolean   @default(false)
+  lastSyncAt      DateTime?
+  lastSyncStatus  String?   @db.VarChar(64)
+  mappings        Json?
+  syncPreferences Json?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  deletedAt       DateTime?
+
+  customer        Customer              @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  syncLogs        ExternalSyncLog[]
+  apiKeys         WorkspaceApiKey[]
+  inboundReceipts InboundEventReceipt[]
+
+  @@index([customerId, deletedAt])
+}
+
+model ExternalSyncLog {
+  id               String   @id @default(uuid()) @db.Uuid
+  customerId       String   @db.Uuid
+  integrationId    String?  @db.Uuid
+  action           String   @db.VarChar(64)
+  recordsProcessed Int      @default(0)
+  successRecords   Int      @default(0)
+  failedRecords    Int      @default(0)
+  status           String   @db.VarChar(32)
+  message          String?  @db.Text
+  createdAt        DateTime @default(now())
+
+  customer    Customer             @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  integration ExternalIntegration? @relation(fields: [integrationId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@index([customerId, integrationId, createdAt])
+}
+
+model GoogleBusinessProfile {
+  id              String    @id @default(uuid()) @db.Uuid
+  customerId      String    @unique @db.Uuid
+  status          String    @default("disconnected") @db.VarChar(32)
+  googleEmail     String?   @db.VarChar(191)
+  placeId         String?   @db.VarChar(128)
+  locationName    String?   @db.VarChar(191)
+  tokensEncrypted Json?
+  lastSyncAt      DateTime?
+  updatedAt       DateTime  @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+}
+
+model GooglePlacesSearch {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String   @db.Uuid
+  keyword    String   @db.VarChar(191)
+  category   String?  @db.VarChar(128)
+  location   String?  @db.VarChar(191)
+  totalFound Int      @default(0)
+  status     String   @db.VarChar(32)
+  createdAt  DateTime @default(now())
+
+  customer        Customer                  @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  extractedPlaces GoogleExtractedBusiness[]
+
+  @@index([customerId, createdAt])
+}
+
+model GoogleExtractedBusiness {
+  id          String   @id @default(uuid()) @db.Uuid
+  customerId  String   @db.Uuid
+  searchId    String?  @db.Uuid
+  name        String   @db.VarChar(191)
+  category    String?  @db.VarChar(128)
+  phone       String?  @db.VarChar(32)
+  email       String?  @db.VarChar(191)
+  website     String?  @db.VarChar(255)
+  address     String?  @db.VarChar(255)
+  city        String?  @db.VarChar(64)
+  country     String?  @db.VarChar(64)
+  placeId     String?  @db.VarChar(128)
+  rating      Decimal? @db.Decimal(3, 2)
+  reviewCount Int      @default(0)
+  source      String   @default("Google Places") @db.VarChar(64)
+  status      String   @default("Extracted") @db.VarChar(32)
+  extractedAt DateTime @default(now())
+
+  customer Customer            @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  search   GooglePlacesSearch? @relation(fields: [searchId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@index([customerId, status, extractedAt])
+  @@index([customerId, placeId])
+}
+
+model InstagramCommentRule {
+  id           String   @id @default(uuid()) @db.Uuid
+  customerId   String   @db.Uuid
+  keyword      String   @db.VarChar(128)
+  publicReply  String?  @db.Text
+  privateReply String   @db.Text
+  enabled      Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  customer Customer              @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  logs     InstagramCommentLog[]
+
+  @@index([customerId, enabled])
+}
+
+model InstagramCommentLog {
+  id                 String    @id @default(uuid()) @db.Uuid
+  customerId         String    @db.Uuid
+  ruleId             String?   @db.Uuid
+  commenter          String    @db.VarChar(128)
+  postId             String?   @db.VarChar(128)
+  keyword            String    @db.VarChar(128)
+  status             String    @db.VarChar(128)
+  guardrailExpiresAt DateTime?
+  createdAt          DateTime  @default(now())
+
+  customer Customer              @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  rule     InstagramCommentRule? @relation(fields: [ruleId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@index([customerId, commenter, guardrailExpiresAt])
+  @@index([customerId, createdAt])
+}
+
+model PlatformSetting {
+  id        String   @id @default(uuid()) @db.Uuid
+  key       String   @unique @db.VarChar(64)
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+model MetaTechPartnerApplication {
+  id                    String   @id @default(uuid()) @db.Uuid
+  applicationCode       String   @unique @db.VarChar(64)
+  track                 String   @db.VarChar(128)
+  status                String   @default("Draft") @db.VarChar(32)
+  businessInfo          Json?
+  verificationChecklist Json?
+  documents             Json?
+  permissions           Json?
+  rejectionReason       String?  @db.Text
+  updatedAt             DateTime @updatedAt
+}
+
+model Notification {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String?  @db.Uuid
+  userId     String?  @db.Uuid
+  targetRole String   @db.VarChar(32)
+  type       String   @db.VarChar(64)
+  title      String   @db.VarChar(191)
+  message    String   @db.Text
+  route      String?  @db.VarChar(191)
+  isRead     Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  customer Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  user     User?     @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([customerId, userId, isRead])
+}
+
+model ImportExportJob {
+  id            String    @id @default(uuid()) @db.Uuid
+  customerId    String?   @db.Uuid
+  userId        String    @db.Uuid
+  jobType       String    @db.VarChar(32)
+  module        String    @db.VarChar(64)
+  status        String    @db.VarChar(32)
+  fileKey       String?   @db.VarChar(255)
+  totalRows     Int       @default(0)
+  processedRows Int       @default(0)
+  failedRows    Int       @default(0)
+  errorReport   Json?
+  createdAt     DateTime  @default(now())
+  completedAt   DateTime?
+
+  customer Customer? @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  user     User      @relation(fields: [userId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@index([customerId, createdAt])
+}
+
+model ScheduledAutomationJob {
+  id             String    @id @default(uuid()) @db.Uuid
+  customerId     String    @db.Uuid
+  automationId   String?   @db.Uuid
+  appointmentId  String?   @db.Uuid
+  invoiceId      String?   @db.Uuid
+  contactId      String?   @db.Uuid
+  eventType      String    @db.VarChar(64)
+  recipientName  String    @db.VarChar(191)
+  recipientPhone String    @db.VarChar(32)
+  payload        Json?
+  scheduledFor   DateTime
+  status         String    @default("Pending") @db.VarChar(32)
+  cancelReason   String?   @db.VarChar(255)
+  executedAt     DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  customer    Customer        @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  automation  Automation?     @relation(fields: [automationId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  appointment Appointment?    @relation(fields: [appointmentId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  invoice     PaymentInvoice? @relation(fields: [invoiceId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  contact     Contact?        @relation(fields: [contactId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([status, scheduledFor])
+  @@index([customerId, appointmentId, status])
+  @@index([customerId, invoiceId, status])
+}
+
+model WorkspaceApiKey {
+  id            String    @id @default(uuid()) @db.Uuid
+  customerId    String    @db.Uuid
+  integrationId String?   @db.Uuid
+  name          String    @db.VarChar(128)
+  keyPrefix     String    @db.VarChar(32)
+  keyHash       String    @unique @db.VarChar(128)
+  lastUsedAt    DateTime?
+  revokedAt     DateTime?
+  createdAt     DateTime  @default(now())
+
+  customer    Customer             @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  integration ExternalIntegration? @relation(fields: [integrationId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@index([customerId, revokedAt])
+}
+
+model InboundEventReceipt {
+  id              String   @id @default(uuid()) @db.Uuid
+  customerId      String   @db.Uuid
+  integrationId   String?  @db.Uuid
+  externalEventId String   @db.VarChar(191)
+  eventType       String   @db.VarChar(64)
+  status          String   @db.VarChar(32)
+  payloadHash     String?  @db.VarChar(64)
+  responseSummary Json?
+  createdAt       DateTime @default(now())
+
+  customer    Customer             @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  integration ExternalIntegration? @relation(fields: [integrationId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+
+  @@unique([customerId, externalEventId])
+  @@index([customerId, createdAt])
+}
+
+model MetaWebhookEvent {
+  id             String    @id @default(uuid()) @db.Uuid
+  idempotencyKey String    @unique @db.VarChar(128)
+  objectType     String    @db.VarChar(64)
+  entryId        String?   @db.VarChar(64)
+  phoneNumberId  String?   @db.VarChar(64)
+  customerId     String?   @db.Uuid
+  payload        Json
+  status         String    @default("received") @db.VarChar(32)
+  attempts       Int       @default(0)
+  lastError      String?   @db.Text
+  processedAt    DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([status, createdAt])
+  @@index([customerId, createdAt])
+  @@index([phoneNumberId, createdAt])
+}

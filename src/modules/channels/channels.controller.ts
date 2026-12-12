@@ -1,0 +1,62 @@
+import type { Request, Response } from 'express';
+import { ForbiddenError, UnauthorizedError } from '../../common/errors/AppError';
+import { sendSuccess } from '../../common/responses/apiResponse';
+import {
+  connectWhatsAppDtoSchema,
+  disconnectWhatsAppDtoSchema,
+  embeddedSignupWhatsAppDtoSchema,
+} from './channels.dto';
+import type { ChannelsService } from './channels.service';
+
+function requireTenant(req: Request): string {
+  if (!req.user) {
+    throw new UnauthorizedError('Authentication required');
+  }
+  if (!req.tenantCustomerId) {
+    throw new ForbiddenError('Tenant workspace context is required');
+  }
+  return req.tenantCustomerId;
+}
+
+export class ChannelsController {
+  constructor(private readonly channelsService: ChannelsService) {}
+
+  list = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenant(req);
+    const channels = await this.channelsService.list(customerId);
+    sendSuccess(res, channels);
+  };
+
+  connectWhatsApp = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenant(req);
+    const dto = connectWhatsAppDtoSchema.parse(req.body);
+    const channel = await this.channelsService.connectWhatsApp(customerId, dto, {
+      userId: req.user!.userId,
+      ipAddress: req.ip,
+      userAgent: req.get('user-agent') ?? undefined,
+    });
+    sendSuccess(res, channel);
+  };
+
+  embeddedSignupWhatsApp = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenant(req);
+    const dto = embeddedSignupWhatsAppDtoSchema.parse(req.body);
+    const channel = await this.channelsService.embeddedSignupWhatsApp(customerId, dto, {
+      userId: req.user!.userId,
+      ipAddress: req.ip,
+      userAgent: req.get('user-agent') ?? undefined,
+    });
+    sendSuccess(res, channel, 201);
+  };
+
+  disconnectWhatsApp = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenant(req);
+    const dto = disconnectWhatsAppDtoSchema.parse(req.body ?? {});
+    const channel = await this.channelsService.disconnectWhatsApp(customerId, dto, {
+      userId: req.user!.userId,
+      ipAddress: req.ip,
+      userAgent: req.get('user-agent') ?? undefined,
+    });
+    sendSuccess(res, channel);
+  };
+}

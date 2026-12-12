@@ -1,0 +1,245 @@
+import crypto from 'node:crypto';
+import type { Prisma, PrismaClient } from '@prisma/client';
+import { ConflictError, NotFoundError } from '../../common/errors/AppError';
+import { buildPaginationMeta } from '../../common/utils/pagination';
+import { hashPassword } from '../../common/utils/password';
+import { getPrismaClient } from '../../config/database';
+import type {
+  CreateCustomerDto,
+  ListCustomersQuery,
+  UpdateCustomerDto,
+  UpdateCustomerResellingDto,
+  UpdateCustomerStatusDto,
+} from './customers.dto';
+
+export interface ActorContext {
+  userId: string;
+  ipAddress?: string;
+  userAgent?: string;
+}
+
+export class CustomersService {
+  constructor(private readonly getPrisma: () => PrismaClient = getPrismaClient) {}
+
+  async list(query: ListCustomersQuery) {
+    const prisma = this.getPrisma();
+    const where: Prisma.CustomerWhereInput = {
+      deletedAt: null,
+      ...(query.status ? { status: query.status } : {}),
+      ...(query.planTier ? { planTier: query.planTier } : {}),
+      ...(query.search
+        ? {
+            OR: [
+              { companyName: { contains: query.search, mode: 'insensitive' } },
+              { contactPerson: { contains: query.search, mode: 'insensitive' } },
+              { email: { contains: query.search, mode: 'insensitive' } },
+            ],
+          }
+        : {}),
+    };
+
+    const skip = (query.page - 1) * query.limit;
+    const [items, total] = await Promise.all([
+      prisma.customer.findMany({
+        where,
+        skip,
+        take: query.limit,
+        orderBy: { createdAt: 'desc' },
+      }),
+      prisma.customer.count({ where }),
+    ]);
+
+    return {
+      items,
+      meta: buildPaginationMeta(total, query.page, query.limit),
+    };
+  }
+
+  async getById(id: string) {
+    const prisma = this.getPrisma();
+    const customer = await prisma.customer.findFirst({
+      where: { id, deletedAt: null },
+    });
+    if (!customer) {
+      throw new NotFoundError('Customer workspace not found');
+    }
+    return customer;
+  }
+
+  async create(dto: CreateCustomerDto, actor: ActorContext) {
+    const prisma = this.getPrisma();
+    const adminEmail = (dto.adminEmail ?? dto.email).trim().toLowerCase();
+
+    if (dto.adminPassword) {
+      const existingUser = await prisma.user.findUnique({
+        where: { email: adminEmail },
+        select: { id: true },
+      });
+      if (existingUser) {
+        throw new ConflictError('A user with this admin email already exists');
+      }
+    }
+
+    const adminPasswordHash = dto.adminPassword ? await hashPassword(dto.adminPassword) : null;
+
+    const workspaceCode =
+      dto.workspaceCode?.trim().toLowerCase() ??
+      `${dto.companyName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 40) || 'ws'}-${crypto.randomBytes(3).toString('hex')}`;
+
+    return prisma.$transaction(async (tx) => {
+      const customer = await tx.customer.create({
+        data: {
+          workspaceCode,
+          companyName: dto.companyName,
+          contactPerson: dto.contactPerson,
+          email: dto.email.trim().toLowerCase(),
+          adminEmail,
+          phone: dto.phone,
+          whatsappNumber: dto.whatsappNumber,
+          assignedSoftware: dto.assignedSoftware,
+          planTier: dto.planTier,
+          industry: dto.industry,
+          country: dto.country,
+          activeSeats: dto.activeSeats,
+          monthlyQuota: dto.monthlyQuota,
+        },
+      });
+
+      if (adminPasswordHash) {
+        const customerAdminRole = await tx.role.findUniqueOrThrow({
+          where: { code: 'CUSTOMER_ADMIN' },
+        });
+        await tx.user.create({
+          data: {
+            customerId: customer.id,
+            roleId: customerAdminRole.id,
+            name: dto.contactPerson,
+            email: adminEmail,
+            passwordHash: adminPasswordHash,
+            status: 'Active',
+            country: dto.country,
+          },
+        });
+      }
+
+      await tx.auditLog.create({
+        data: {
+          customerId: customer.id,
+          actorUserId: actor.userId,
+          action: 'CUSTOMER_CREATE',
+          resourceType: 'Customer',
+          resourceId: customer.id,
+          ipAddress: actor.ipAddress?.slice(0, 64),
+          userAgent: actor.userAgent?.slice(0, 255),
+          afterState: {
+            companyName: customer.companyName,
+            planTier: customer.planTier,
+            status: customer.status,
+          },
+        },
+      });
+
+      return customer;
+    });
+  }
+
+  async update(id: string, dto: UpdateCustomerDto, actor: ActorContext) {
+    const prisma = this.getPrisma();
+    const existing = await this.getById(id);
+
+    return prisma.$transaction(async (tx) => {
+      const updated = await tx.customer.update({
+        where: { id },
+        data: {
+          ...(dto.companyName !== undefined ? { companyName: dto.companyName } : {}),
+          ...(dto.contactPerson !== undefined ? { contactPerson: dto.contactPerson } : {}),
+          ...(dto.email !== undefined ? { email: dto.email.trim().toLowerCase() } : {}),
+          ...(dto.phone !== undefined ? { phone: dto.phone } : {}),
+          ...(dto.whatsappNumber !== undefined ? { whatsappNumber: dto.whatsappNumber } : {}),
+          ...(dto.assignedSoftware !== undefined ? { assignedSoftware: dto.assignedSoftware } : {}),
+          ...(dto.planTier !== undefined ? { planTier: dto.planTier } : {}),
+          ...(dto.industry !== undefined ? { industry: dto.industry } : {}),
+          ...(dto.country !== undefined ? { country: dto.country } : {}),
+          ...(dto.activeSeats !== undefined ? { activeSeats: dto.activeSeats } : {}),
+          ...(dto.monthlyQuota !== undefined ? { monthlyQuota: dto.monthlyQuota } : {}),
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          customerId: id,
+          actorUserId: actor.userId,
+          action: 'CUSTOMER_UPDATE',
+          resourceType: 'Customer',
+          resourceId: id,
+          ipAddress: actor.ipAddress?.slice(0, 64),
+          userAgent: actor.userAgent?.slice(0, 255),
+          beforeState: { companyName: existing.companyName, planTier: existing.planTier },
+          afterState: { companyName: updated.companyName, planTier: updated.planTier },
+        },
+      });
+
+      return updated;
+    });
+  }
+
+  async updateStatus(id: string, dto: UpdateCustomerStatusDto, actor: ActorContext) {
+    const prisma = this.getPrisma();
+    const existing = await this.getById(id);
+
+    return prisma.$transaction(async (tx) => {
+      const updated = await tx.customer.update({
+        where: { id },
+        data: { status: dto.status },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          customerId: id,
+          actorUserId: actor.userId,
+          action: 'CUSTOMER_STATUS_UPDATE',
+          resourceType: 'Customer',
+          resourceId: id,
+          ipAddress: actor.ipAddress?.slice(0, 64),
+          userAgent: actor.userAgent?.slice(0, 255),
+          beforeState: { status: existing.status },
+          afterState: { status: updated.status },
+        },
+      });
+
+      return updated;
+    });
+  }
+
+  async updateReselling(id: string, dto: UpdateCustomerResellingDto, actor: ActorContext) {
+    const prisma = this.getPrisma();
+    await this.getById(id);
+
+    return prisma.$transaction(async (tx) => {
+      const updated = await tx.customer.update({
+        where: { id },
+        data: {
+          resellingConfig: dto.resellingConfig as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          customerId: id,
+          actorUserId: actor.userId,
+          action: 'CUSTOMER_RESELLING_UPDATE',
+          resourceType: 'Customer',
+          resourceId: id,
+          ipAddress: actor.ipAddress?.slice(0, 64),
+          userAgent: actor.userAgent?.slice(0, 255),
+        },
+      });
+
+      return updated;
+    });
+  }
+}
