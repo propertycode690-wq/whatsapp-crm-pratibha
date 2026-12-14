@@ -27,6 +27,18 @@ export class ChannelsController {
     sendSuccess(res, channels);
   };
 
+  getWhatsAppStatus = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenant(req);
+    const status = await this.channelsService.getWhatsAppStatus(customerId);
+    sendSuccess(res, status);
+  };
+
+  createEmbeddedSignupSession = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenant(req);
+    const session = this.channelsService.createEmbeddedSignupSession(customerId, req.user!.userId);
+    sendSuccess(res, session);
+  };
+
   connectWhatsApp = async (req: Request, res: Response): Promise<void> => {
     const customerId = requireTenant(req);
     const dto = connectWhatsAppDtoSchema.parse(req.body);

@@ -32,6 +32,25 @@ export interface InstagramCommentHookPayload {
   text: string;
 }
 
+interface MetaWhatsAppRawMessage {
+  id?: string;
+  from?: string;
+  to?: string;
+  timestamp?: string | number;
+  type?: string;
+  text?: { body?: string };
+  image?: { id?: string; caption?: string; mime_type?: string };
+  document?: { id?: string; caption?: string; filename?: string; mime_type?: string };
+  audio?: { id?: string; mime_type?: string };
+  video?: { id?: string; caption?: string; mime_type?: string };
+  sticker?: { id?: string; mime_type?: string };
+  location?: { latitude?: number; longitude?: number; name?: string; address?: string };
+  reaction?: { message_id?: string; emoji?: string };
+  interactive?: { type?: string; button_reply?: { title?: string }; list_reply?: { title?: string } };
+  contacts?: Array<{ name?: { formatted_name?: string } }>;
+  history_context?: { status?: string; from_me?: boolean };
+}
+
 interface MetaWebhookPayload {
   object?: string;
   entry?: Array<{
@@ -41,14 +60,34 @@ interface MetaWebhookPayload {
       value?: {
         id?: string;
         text?: string;
+        event?: string;
+        current_limit?: string;
+        display_phone_number?: string;
         from?: { id?: string; username?: string };
         media?: { id?: string };
-        metadata?: { phone_number_id?: string };
-        messages?: Array<{
-          id?: string;
-          from?: string;
+        metadata?: { phone_number_id?: string; display_phone_number?: string };
+        contacts?: Array<{
+          wa_id?: string;
+          profile?: { name?: string };
+        }>;
+        messages?: MetaWhatsAppRawMessage[];
+        message_echoes?: MetaWhatsAppRawMessage[];
+        state_sync?: Array<{
           type?: string;
-          text?: { body?: string };
+          action?: string;
+          contact?: {
+            full_name?: string;
+            first_name?: string;
+            phone_number?: string;
+          };
+          metadata?: { timestamp?: string | number };
+        }>;
+        history?: Array<{
+          metadata?: { phase?: number; chunk_order?: number; progress?: number };
+          threads?: Array<{
+            id?: string;
+            messages?: MetaWhatsAppRawMessage[];
+          }>;
         }>;
         statuses?: Array<{
           id?: string;
@@ -114,6 +153,147 @@ const ALLOWED_PREVIOUS_RECIPIENT_STATUSES: Record<
 
 function isPrismaUniqueConstraintError(err: unknown): boolean {
   return typeof err === 'object' && err !== null && (err as { code?: unknown }).code === 'P2002';
+}
+
+function parseMetaTimestamp(ts?: string | number): Date | null {
+  if (ts === undefined || ts === null || ts === '') return null;
+  const num = typeof ts === 'number' ? ts : Number(ts);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const ms = num > 1e12 ? num : num * 1000;
+  return new Date(ms);
+}
+
+type SupportedMessageType =
+  | 'text'
+  | 'template'
+  | 'image'
+  | 'document'
+  | 'audio'
+  | 'video'
+  | 'sticker'
+  | 'interactive'
+  | 'location'
+  | 'contacts'
+  | 'reaction'
+  | 'unsupported';
+
+function extractWhatsAppMessageContent(msg: MetaWhatsAppRawMessage): {
+  messageType: SupportedMessageType;
+  bodyText: string;
+  mediaUrl: string | null;
+  mediaMimeType: string | null;
+  metadata: Record<string, unknown> | null;
+} {
+  const rawType = (msg.type || 'text').toLowerCase();
+  if (rawType === 'text') {
+    return {
+      messageType: 'text',
+      bodyText: msg.text?.body || '[text]',
+      mediaUrl: null,
+      mediaMimeType: null,
+      metadata: null,
+    };
+  }
+  if (rawType === 'image') {
+    const mediaId = msg.image?.id || null;
+    return {
+      messageType: 'image',
+      bodyText: msg.image?.caption || '[image]',
+      mediaUrl: mediaId ? `/api/v1/conversations/media/${encodeURIComponent(mediaId)}` : null,
+      mediaMimeType: msg.image?.mime_type ?? null,
+      metadata: mediaId ? { mediaId } : null,
+    };
+  }
+  if (rawType === 'document') {
+    const mediaId = msg.document?.id || null;
+    return {
+      messageType: 'document',
+      bodyText: msg.document?.caption || msg.document?.filename || '[document]',
+      mediaUrl: mediaId ? `/api/v1/conversations/media/${encodeURIComponent(mediaId)}` : null,
+      mediaMimeType: msg.document?.mime_type ?? null,
+      metadata: {
+        ...(mediaId ? { mediaId } : {}),
+        ...(msg.document?.filename ? { filename: msg.document.filename } : {}),
+      },
+    };
+  }
+  if (rawType === 'audio') {
+    const mediaId = msg.audio?.id || null;
+    return {
+      messageType: 'audio',
+      bodyText: '[audio]',
+      mediaUrl: mediaId ? `/api/v1/conversations/media/${encodeURIComponent(mediaId)}` : null,
+      mediaMimeType: msg.audio?.mime_type ?? null,
+      metadata: mediaId ? { mediaId } : null,
+    };
+  }
+  if (rawType === 'video') {
+    const mediaId = msg.video?.id || null;
+    return {
+      messageType: 'video',
+      bodyText: msg.video?.caption || '[video]',
+      mediaUrl: mediaId ? `/api/v1/conversations/media/${encodeURIComponent(mediaId)}` : null,
+      mediaMimeType: msg.video?.mime_type ?? null,
+      metadata: mediaId ? { mediaId } : null,
+    };
+  }
+  if (rawType === 'sticker') {
+    const mediaId = msg.sticker?.id || null;
+    return {
+      messageType: 'sticker',
+      bodyText: '[sticker]',
+      mediaUrl: mediaId ? `/api/v1/conversations/media/${encodeURIComponent(mediaId)}` : null,
+      mediaMimeType: msg.sticker?.mime_type ?? null,
+      metadata: mediaId ? { mediaId } : null,
+    };
+  }
+  if (rawType === 'location') {
+    const label = msg.location?.name || msg.location?.address || '[location]';
+    return {
+      messageType: 'location',
+      bodyText: label,
+      mediaUrl: null,
+      mediaMimeType: null,
+      metadata: msg.location ? { ...msg.location } : null,
+    };
+  }
+  if (rawType === 'reaction') {
+    return {
+      messageType: 'reaction',
+      bodyText: msg.reaction?.emoji || '[reaction]',
+      mediaUrl: null,
+      mediaMimeType: null,
+      metadata: msg.reaction ? { ...msg.reaction } : null,
+    };
+  }
+  if (rawType === 'interactive') {
+    const replyTitle =
+      msg.interactive?.button_reply?.title || msg.interactive?.list_reply?.title || '[interactive]';
+    return {
+      messageType: 'interactive',
+      bodyText: replyTitle,
+      mediaUrl: null,
+      mediaMimeType: null,
+      metadata: msg.interactive ? { ...msg.interactive } : null,
+    };
+  }
+  if (rawType === 'contacts') {
+    const contactName = msg.contacts?.[0]?.name?.formatted_name || '[contact]';
+    return {
+      messageType: 'contacts',
+      bodyText: contactName,
+      mediaUrl: null,
+      mediaMimeType: null,
+      metadata: msg.contacts ? { contacts: msg.contacts } : null,
+    };
+  }
+  return {
+    messageType: 'unsupported',
+    bodyText: `[${rawType || 'message'}]`,
+    mediaUrl: null,
+    mediaMimeType: null,
+    metadata: { rawType },
+  };
 }
 
 export class WebhooksService {
@@ -365,6 +545,9 @@ export class WebhooksService {
   async processMetaWebhook(payload: MetaWebhookPayload) {
     const prisma = this.getPrisma();
     let processedMessages = 0;
+    let processedEchoes = 0;
+    let processedHistoryMessages = 0;
+    let processedContactsSynced = 0;
     let processedStatuses = 0;
     let processedLeadGen = 0;
     let processedComments = 0;
@@ -401,16 +584,373 @@ export class WebhooksService {
           continue;
         }
 
+        // Account & quality updates (Coexistence disconnects, quality/tier updates)
+        if (
+          change.field === 'account_update' ||
+          change.field === 'phone_number_quality_update'
+        ) {
+          const phoneNumberId = value.metadata?.phone_number_id;
+          const account = await prisma.channelAccount.findFirst({
+            where: {
+              channelType: 'WhatsApp',
+              ...(phoneNumberId
+                ? { phoneNumberId }
+                : entry.id
+                ? { wabaId: entry.id }
+                : {}),
+            },
+            orderBy: { updatedAt: 'desc' },
+            select: { id: true, customerId: true },
+          });
+
+          if (account) {
+            const eventName = String(value.event || '').toUpperCase();
+            const isDisconnectEvent = [
+              'PARTNER_REMOVED',
+              'PARTNER_APP_UNINSTALLED',
+              'ACCOUNT_DELETED',
+              'DISABLED',
+              'BANNED',
+              'SMB_APP_UNLINKED',
+            ].includes(eventName);
+
+            if (isDisconnectEvent) {
+              await prisma.channelAccount
+                .update({
+                  where: { id: account.id },
+                  data: {
+                    status: 'disconnected',
+                    coexistenceStatus: 'disconnected',
+                    lastErrorCode: eventName.slice(0, 64),
+                    lastErrorMessage: `Meta account update: ${eventName}`.slice(0, 255),
+                  },
+                })
+                .catch(() => {});
+
+              if (
+                typeof (prisma as unknown as { notification?: { create?: unknown } }).notification
+                  ?.create === 'function'
+              ) {
+                await prisma.notification
+                  .create({
+                    data: {
+                      customerId: account.customerId,
+                      targetRole: 'CUSTOMER_ADMIN',
+                      title: 'WhatsApp Account Disconnected',
+                      message: `Your WhatsApp account was disconnected (${eventName}). Please reconnect if needed.`,
+                      type: 'warning',
+                    },
+                  })
+                  .catch(() => {});
+              }
+
+              realtimeEmitter.emitToTenant(account.customerId, 'channel:disconnected', {
+                channelAccountId: account.id,
+                reason: eventName,
+              });
+            } else if (change.field === 'phone_number_quality_update') {
+              await prisma.channelAccount
+                .update({
+                  where: { id: account.id },
+                  data: {
+                    ...(eventName ? { qualityRating: eventName.slice(0, 32) } : {}),
+                    ...(value.current_limit
+                      ? { messagingLimit: String(value.current_limit).slice(0, 64) }
+                      : {}),
+                    lastSyncedAt: new Date(),
+                  },
+                })
+                .catch(() => {});
+            }
+          }
+          continue;
+        }
+
         const phoneNumberId = value.metadata?.phone_number_id;
         const channelAccount = phoneNumberId
           ? await prisma.channelAccount.findFirst({
               where: { phoneNumberId, channelType: 'WhatsApp', status: 'connected' },
               orderBy: { updatedAt: 'desc' },
-              select: { id: true, customerId: true },
+              select: { id: true, customerId: true, phoneOrUsername: true },
             })
           : null;
 
+        // Coexistence: Business App-originated outbound message echoes (NEVER trigger AI or bill wallet)
+        if (change.field === 'smb_message_echoes') {
+          const echoes = Array.isArray(value.message_echoes)
+            ? value.message_echoes
+            : Array.isArray(value.messages)
+            ? value.messages
+            : [];
+          if (channelAccount) {
+            for (const echo of echoes) {
+              const recipientPhone = String(echo.to || '').replace(/\D/g, '');
+              if (!echo.id || !recipientPhone) continue;
+
+              const existingMsg = await prisma.message.findUnique({
+                where: { externalMessageId: echo.id },
+                select: { id: true },
+              });
+              if (existingMsg) continue;
+
+              const extracted = extractWhatsAppMessageContent(echo);
+              const eventTime = parseMetaTimestamp(echo.timestamp) ?? new Date();
+
+              const conversation = await prisma.conversation.upsert({
+                where: {
+                  customerId_channel_externalContactId: {
+                    customerId: channelAccount.customerId,
+                    channel: 'WhatsApp',
+                    externalContactId: recipientPhone,
+                  },
+                },
+                update: {
+                  lastMessagePreview: extracted.bodyText.slice(0, 255),
+                  lastMessageAt: eventTime,
+                },
+                create: {
+                  customerId: channelAccount.customerId,
+                  channelAccountId: channelAccount.id,
+                  channel: 'WhatsApp',
+                  externalContactId: recipientPhone,
+                  unreadCount: 0,
+                  lastMessagePreview: extracted.bodyText.slice(0, 255),
+                  lastMessageAt: eventTime,
+                },
+              });
+
+              let createdEcho;
+              try {
+                createdEcho = await prisma.message.create({
+                  data: {
+                    customerId: channelAccount.customerId,
+                    conversationId: conversation.id,
+                    senderType: 'Agent',
+                    origin: 'WHATSAPP_BUSINESS_APP',
+                    externalMessageId: echo.id,
+                    messageType: extracted.messageType,
+                    body: extracted.bodyText,
+                    mediaUrl: extracted.mediaUrl,
+                    mediaMimeType: extracted.mediaMimeType,
+                    metadata: extracted.metadata
+                      ? (extracted.metadata as Prisma.InputJsonValue)
+                      : undefined,
+                    providerTimestamp: eventTime,
+                    status: 'sent',
+                  },
+                });
+              } catch (err) {
+                if (isPrismaUniqueConstraintError(err)) {
+                  continue;
+                }
+                throw err;
+              }
+
+              realtimeEmitter.emitToTenant(
+                channelAccount.customerId,
+                'conversation:message',
+                createdEcho
+              );
+              realtimeEmitter.emitToTenant(
+                channelAccount.customerId,
+                'conversation:updated',
+                conversation
+              );
+              processedEchoes += 1;
+            }
+          }
+          continue;
+        }
+
+        // Coexistence: Business App contact state sync
+        if (change.field === 'smb_app_state_sync') {
+          if (
+            channelAccount &&
+            Array.isArray(value.state_sync) &&
+            typeof (prisma as unknown as { contact?: { findFirst?: unknown; create?: unknown } })
+              .contact?.findFirst === 'function'
+          ) {
+            for (const item of value.state_sync) {
+              if (item.type !== 'contact' || !item.contact?.phone_number) continue;
+              const digits = String(item.contact.phone_number).replace(/\D/g, '');
+              if (!digits) continue;
+              const normalizedPhone = `+${digits}`;
+              const displayName =
+                item.contact.full_name || item.contact.first_name || normalizedPhone;
+
+              const existingContact = await prisma.contact.findFirst({
+                where: {
+                  customerId: channelAccount.customerId,
+                  deletedAt: null,
+                  OR: [{ phone: normalizedPhone }, { phone: digits }],
+                },
+                select: { id: true, name: true },
+              });
+
+              if (existingContact) {
+                if (
+                  displayName &&
+                  displayName !== existingContact.name &&
+                  typeof prisma.contact.update === 'function'
+                ) {
+                  await prisma.contact
+                    .update({
+                      where: { id: existingContact.id },
+                      data: { name: displayName.slice(0, 191) },
+                    })
+                    .catch(() => {});
+                }
+              } else if (typeof prisma.contact.create === 'function') {
+                await prisma.contact
+                  .create({
+                    data: {
+                      customerId: channelAccount.customerId,
+                      name: displayName.slice(0, 191),
+                      phone: normalizedPhone.slice(0, 32),
+                      channel: 'WhatsApp',
+                      source: 'WhatsApp Business App Sync',
+                      consentStatus: 'Consent_Pending',
+                      customerSince: new Date(),
+                    },
+                  })
+                  .catch(() => {});
+              }
+              processedContactsSynced += 1;
+            }
+
+            if (typeof prisma.channelAccount.update === 'function') {
+              await prisma.channelAccount
+                .update({
+                  where: { id: channelAccount.id },
+                  data: { contactsSyncStatus: 'synced', lastSyncedAt: new Date() },
+                })
+                .catch(() => {});
+            }
+          }
+          continue;
+        }
+
+        // Coexistence: Historical chat synchronization
+        if (change.field === 'history') {
+          if (channelAccount && Array.isArray(value.history)) {
+            const bizDigits = String(
+              value.metadata?.display_phone_number || channelAccount.phoneOrUsername || ''
+            ).replace(/\D/g, '');
+            let maxProgress = 0;
+
+            for (const chunk of value.history) {
+              const progress = Number(chunk.metadata?.progress ?? 0);
+              if (progress > maxProgress) maxProgress = progress;
+
+              for (const thread of chunk.threads ?? []) {
+                const threadPhone = String(thread.id || '').replace(/\D/g, '');
+                if (!threadPhone) continue;
+
+                for (const hMsg of thread.messages ?? []) {
+                  if (!hMsg.id) continue;
+
+                  const existingMsg = await prisma.message.findUnique({
+                    where: { externalMessageId: hMsg.id },
+                    select: { id: true },
+                  });
+                  if (existingMsg) continue;
+
+                  const extracted = extractWhatsAppMessageContent(hMsg);
+                  const eventTime = parseMetaTimestamp(hMsg.timestamp) ?? new Date();
+                  const fromDigits = String(hMsg.from || '').replace(/\D/g, '');
+                  const isFromBiz =
+                    Boolean(hMsg.history_context?.from_me) ||
+                    (Boolean(bizDigits) && fromDigits === bizDigits);
+
+                  const existingConv =
+                    typeof prisma.conversation.findFirst === 'function'
+                      ? await prisma.conversation.findFirst({
+                          where: {
+                            customerId: channelAccount.customerId,
+                            channel: 'WhatsApp',
+                            externalContactId: threadPhone,
+                          },
+                          select: { id: true, lastMessageAt: true },
+                        })
+                      : null;
+
+                  const shouldUpdateLastMessage =
+                    !existingConv?.lastMessageAt || eventTime > existingConv.lastMessageAt;
+
+                  const conversation = await prisma.conversation.upsert({
+                    where: {
+                      customerId_channel_externalContactId: {
+                        customerId: channelAccount.customerId,
+                        channel: 'WhatsApp',
+                        externalContactId: threadPhone,
+                      },
+                    },
+                    update: shouldUpdateLastMessage
+                      ? {
+                          lastMessagePreview: extracted.bodyText.slice(0, 255),
+                          lastMessageAt: eventTime,
+                        }
+                      : {},
+                    create: {
+                      customerId: channelAccount.customerId,
+                      channelAccountId: channelAccount.id,
+                      channel: 'WhatsApp',
+                      externalContactId: threadPhone,
+                      unreadCount: 0,
+                      lastMessagePreview: extracted.bodyText.slice(0, 255),
+                      lastMessageAt: eventTime,
+                    },
+                  });
+
+                  try {
+                    await prisma.message.create({
+                      data: {
+                        customerId: channelAccount.customerId,
+                        conversationId: conversation.id,
+                        senderType: isFromBiz ? 'Agent' : 'Customer',
+                        origin: 'HISTORY_SYNC',
+                        externalMessageId: hMsg.id,
+                        messageType: extracted.messageType,
+                        body: extracted.bodyText,
+                        mediaUrl: extracted.mediaUrl,
+                        mediaMimeType: extracted.mediaMimeType,
+                        metadata: extracted.metadata
+                          ? (extracted.metadata as Prisma.InputJsonValue)
+                          : undefined,
+                        providerTimestamp: eventTime,
+                        status: isFromBiz ? 'sent' : 'delivered',
+                      },
+                    });
+                    processedHistoryMessages += 1;
+                  } catch (err) {
+                    if (isPrismaUniqueConstraintError(err)) {
+                      continue;
+                    }
+                    throw err;
+                  }
+                }
+              }
+            }
+
+            if (typeof prisma.channelAccount.update === 'function') {
+              await prisma.channelAccount
+                .update({
+                  where: { id: channelAccount.id },
+                  data: {
+                    historySyncStatus: maxProgress >= 100 ? 'synced' : 'syncing',
+                    lastSyncedAt: new Date(),
+                  },
+                })
+                .catch(() => {});
+            }
+          }
+          continue;
+        }
+
+        // Standard WhatsApp inbound messages & statuses
         if (channelAccount && Array.isArray(value.messages)) {
+          const senderProfileName = value.contacts?.[0]?.profile?.name?.trim() || null;
+
           for (const msg of value.messages) {
             if (!msg.id || !msg.from) continue;
 
@@ -420,11 +960,12 @@ export class WebhooksService {
             });
             if (existingMsg) continue;
 
-            const bodyText = msg.text?.body || `[${msg.type || 'message'}]`;
+            const extracted = extractWhatsAppMessageContent(msg);
+            const bodyText = extracted.bodyText;
             const normalizedUpper = bodyText.trim().toUpperCase();
             const isOptOut = OPT_OUT_KEYWORDS.has(normalizedUpper);
             const isOptIn = OPT_IN_KEYWORDS.has(normalizedUpper);
-            const now = new Date();
+            const now = parseMetaTimestamp(msg.timestamp) ?? new Date();
 
             const conversation = await prisma.conversation.upsert({
               where: {
@@ -468,6 +1009,39 @@ export class WebhooksService {
                   data: { consentStatus: isOptOut ? 'Opted_Out' : 'Opted_In' },
                 })
                 .catch(() => {});
+            } else if (
+              senderProfileName &&
+              typeof (prisma as unknown as { contact?: { findFirst?: unknown; create?: unknown } })
+                .contact?.findFirst === 'function'
+            ) {
+              const digits = msg.from.replace(/\D/g, '');
+              if (digits) {
+                const existingContact = await prisma.contact
+                  .findFirst({
+                    where: {
+                      customerId: channelAccount.customerId,
+                      deletedAt: null,
+                      OR: [{ phone: `+${digits}` }, { phone: digits }],
+                    },
+                    select: { id: true },
+                  })
+                  .catch(() => null);
+                if (!existingContact && typeof prisma.contact.create === 'function') {
+                  await prisma.contact
+                    .create({
+                      data: {
+                        customerId: channelAccount.customerId,
+                        name: senderProfileName.slice(0, 191),
+                        phone: `+${digits}`.slice(0, 32),
+                        channel: 'WhatsApp',
+                        source: 'WhatsApp Inbound',
+                        consentStatus: 'Opted_In',
+                        customerSince: now,
+                      },
+                    })
+                    .catch(() => {});
+                }
+              }
             }
 
             let createdMsg;
@@ -477,9 +1051,16 @@ export class WebhooksService {
                   customerId: channelAccount.customerId,
                   conversationId: conversation.id,
                   senderType: 'Customer',
+                  origin: 'CUSTOMER_INBOUND',
                   externalMessageId: msg.id,
-                  messageType: msg.type === 'image' || msg.type === 'document' ? msg.type : 'text',
+                  messageType: extracted.messageType,
                   body: bodyText,
+                  mediaUrl: extracted.mediaUrl,
+                  mediaMimeType: extracted.mediaMimeType,
+                  metadata: extracted.metadata
+                    ? (extracted.metadata as Prisma.InputJsonValue)
+                    : undefined,
+                  providerTimestamp: now,
                   status: 'delivered',
                 },
               });
@@ -593,6 +1174,9 @@ export class WebhooksService {
     return {
       received: true,
       processedMessages,
+      processedEchoes,
+      processedHistoryMessages,
+      processedContactsSynced,
       processedStatuses,
       processedLeadGen,
       processedComments,

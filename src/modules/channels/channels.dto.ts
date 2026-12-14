@@ -19,6 +19,11 @@ export const embeddedSignupWhatsAppDtoSchema = z
     phoneNumberId: z.string().trim().min(4).max(64).optional(),
     businessPortfolioId: z.string().trim().min(4).max(64).optional(),
     redirectUri: z.string().trim().url().optional(),
+    state: z.string().trim().min(16).max(512).optional(),
+    onboardingEvent: z
+      .enum(['FINISH', 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING'])
+      .optional(),
+    onboardingMode: z.enum(['CLOUD_API', 'COEXISTENCE']).optional(),
   })
   .strict();
 

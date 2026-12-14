@@ -72,6 +72,27 @@ export interface MetaPhoneNumberSummary {
   verified_name?: string;
   quality_rating?: string;
   messaging_limit_tier?: string;
+  is_on_biz_app?: boolean;
+  platform_type?: string;
+  status?: string;
+  code_verification_status?: string;
+}
+
+export interface MetaWabaDetails {
+  id: string;
+  name?: string;
+  owner_business_info?: {
+    id?: string;
+    name?: string;
+  };
+}
+
+export interface MetaMediaInfo {
+  id: string;
+  url: string;
+  mime_type?: string;
+  sha256?: string;
+  file_size?: number;
 }
 
 export interface MetaPageSummary {
@@ -378,12 +399,23 @@ export class MetaGraphClient {
   }): Promise<MetaPhoneNumberSummary[]> {
     const res = await this.requestJson<{ data?: MetaPhoneNumberSummary[] }>(
       this.buildUrl(
-        `/${params.wabaId}/phone_numbers?fields=id,display_phone_number,verified_name,quality_rating,messaging_limit_tier`
+        `/${params.wabaId}/phone_numbers?fields=id,display_phone_number,verified_name,quality_rating,messaging_limit_tier,is_on_biz_app,platform_type,status`
       ),
       params.accessToken,
       { method: 'GET' }
     );
     return Array.isArray(res.data) ? res.data : [];
+  }
+
+  async getWabaDetails(params: {
+    wabaId: string;
+    accessToken: string;
+  }): Promise<MetaWabaDetails> {
+    return this.requestJson<MetaWabaDetails>(
+      this.buildUrl(`/${params.wabaId}?fields=id,name,owner_business_info`),
+      params.accessToken,
+      { method: 'GET' }
+    );
   }
 
   async subscribeWabaWebhook(params: {
@@ -396,6 +428,111 @@ export class MetaGraphClient {
       { method: 'POST' }
     );
     return { success: Boolean(res.success ?? true) };
+  }
+
+  async unsubscribeWabaWebhook(params: {
+    wabaId: string;
+    accessToken: string;
+  }): Promise<{ success: boolean }> {
+    const res = await this.requestJson<{ success?: boolean }>(
+      this.buildUrl(`/${params.wabaId}/subscribed_apps`),
+      params.accessToken,
+      { method: 'DELETE' }
+    );
+    return { success: Boolean(res.success ?? true) };
+  }
+
+  async requestCoexistenceSync(params: {
+    phoneNumberId: string;
+    accessToken: string;
+    syncType: 'smb_app_state_sync' | 'history';
+  }): Promise<{ requestId?: string; raw: unknown }> {
+    const res = await this.requestJson<{ request_id?: string }>(
+      this.buildUrl(`/${params.phoneNumberId}/smb_app_data`),
+      params.accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          sync_type: params.syncType,
+        }),
+      }
+    );
+    return { requestId: res.request_id, raw: res };
+  }
+
+  async getWhatsAppMediaInfo(params: {
+    mediaId: string;
+    accessToken: string;
+  }): Promise<MetaMediaInfo> {
+    const res = await this.requestJson<MetaMediaInfo>(
+      this.buildUrl(`/${encodeURIComponent(params.mediaId)}`),
+      params.accessToken,
+      { method: 'GET' }
+    );
+    if (!res.url) {
+      throw new MetaGraphError('Meta Graph API did not return a media download URL', 502);
+    }
+    return res;
+  }
+
+  async downloadWhatsAppMedia(params: {
+    mediaUrl: string;
+    accessToken: string;
+  }): Promise<{ buffer: Buffer; contentType: string }> {
+    const response = await this.fetchImpl(params.mediaUrl, {
+      method: 'GET',
+      signal: AbortSignal.timeout(20000),
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+      },
+    });
+    if (!response.ok) {
+      throw new MetaGraphError(`Failed to download Meta media (${response.status})`, response.status);
+    }
+    const arrayBuf = await response.arrayBuffer();
+    return {
+      buffer: Buffer.from(arrayBuf),
+      contentType: response.headers.get('content-type') || 'application/octet-stream',
+    };
+  }
+
+  async uploadWhatsAppMedia(params: {
+    phoneNumberId: string;
+    accessToken: string;
+    fileBuffer: Buffer;
+    mimeType: string;
+    fileName: string;
+  }): Promise<{ mediaId: string }> {
+    const formData = new FormData();
+    formData.append('messaging_product', 'whatsapp');
+    formData.append('type', params.mimeType);
+    formData.append(
+      'file',
+      new Blob([new Uint8Array(params.fileBuffer)], { type: params.mimeType }),
+      params.fileName
+    );
+
+    const response = await this.fetchImpl(this.buildUrl(`/${params.phoneNumberId}/media`), {
+      method: 'POST',
+      signal: AbortSignal.timeout(20000),
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+      },
+      body: formData,
+    });
+    const data = (await response.json().catch(() => ({}))) as {
+      id?: string;
+      error?: { message?: string; code?: number };
+    };
+    if (!response.ok || !data.id) {
+      throw new MetaGraphError(
+        data?.error?.message || `Meta media upload error (${response.status})`,
+        response.status,
+        data?.error?.code
+      );
+    }
+    return { mediaId: data.id };
   }
 
   async verifyManualPhoneToken(params: {

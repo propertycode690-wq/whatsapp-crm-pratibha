@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
 import {
   BadRequestError,
@@ -5,7 +6,7 @@ import {
   NotFoundError,
 } from '../../common/errors/AppError';
 import { MetaGraphClient } from '../../common/services/metaGraphClient';
-import { encryptSecret } from '../../common/utils/crypto';
+import { decryptSecret, encryptSecret } from '../../common/utils/crypto';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import type {
@@ -29,6 +30,13 @@ const SAFE_CHANNEL_SELECT = {
   wabaId: true,
   phoneNumberId: true,
   status: true,
+  onboardingMode: true,
+  isOnBizApp: true,
+  coexistenceStatus: true,
+  contactsSyncStatus: true,
+  historySyncStatus: true,
+  lastErrorCode: true,
+  lastErrorMessage: true,
   qualityRating: true,
   messagingLimit: true,
   metaUserId: true,
@@ -48,6 +56,92 @@ export class ChannelsService {
     private readonly env: AppEnv = getEnv(),
     private readonly metaClient: MetaGraphClient = new MetaGraphClient(env)
   ) {}
+
+  private getOAuthStateSecret(): string {
+    return (
+      this.env.ENCRYPTION_KEY ||
+      this.env.JWT_ACCESS_SECRET ||
+      'dev-meta-embedded-signup-state-secret'
+    );
+  }
+
+  createEmbeddedSignupSession(customerId: string, userId: string) {
+    const exp = Date.now() + 15 * 60 * 1000;
+    const nonce = crypto.randomBytes(12).toString('hex');
+    const payloadB64 = Buffer.from(
+      JSON.stringify({ customerId, userId, nonce, exp }),
+      'utf8'
+    ).toString('base64url');
+    const sig = crypto
+      .createHmac('sha256', this.getOAuthStateSecret())
+      .update(payloadB64)
+      .digest('base64url');
+    const state = `${payloadB64}.${sig}`;
+
+    return {
+      state,
+      expiresAt: new Date(exp).toISOString(),
+      appId: this.env.META_APP_ID ?? null,
+      configId: this.env.META_EMBEDDED_SIGNUP_CONFIG_ID ?? null,
+      graphApiVersion: this.env.META_GRAPH_API_VERSION,
+      ready: Boolean(
+        this.env.META_APP_ID &&
+          this.env.META_APP_SECRET &&
+          this.env.META_EMBEDDED_SIGNUP_CONFIG_ID
+      ),
+    };
+  }
+
+  verifyEmbeddedSignupState(state: string, expectedCustomerId: string, expectedUserId: string): void {
+    const parts = state.split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) {
+      throw new BadRequestError('Invalid Meta Embedded Signup OAuth state parameter');
+    }
+    const [payloadB64, providedSig] = parts;
+    const expectedSig = crypto
+      .createHmac('sha256', this.getOAuthStateSecret())
+      .update(payloadB64)
+      .digest('base64url');
+    const expectedBuf = Buffer.from(expectedSig, 'utf8');
+    const providedBuf = Buffer.from(providedSig, 'utf8');
+    if (
+      expectedBuf.length !== providedBuf.length ||
+      !crypto.timingSafeEqual(expectedBuf, providedBuf)
+    ) {
+      throw new BadRequestError('Meta Embedded Signup OAuth state signature mismatch');
+    }
+
+    let parsed: { customerId?: string; userId?: string; exp?: number };
+    try {
+      parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+        customerId?: string;
+        userId?: string;
+        exp?: number;
+      };
+    } catch {
+      throw new BadRequestError('Malformed Meta Embedded Signup OAuth state payload');
+    }
+
+    if (!parsed.exp || parsed.exp < Date.now()) {
+      throw new BadRequestError('Meta Embedded Signup OAuth state expired; please retry');
+    }
+    if (parsed.customerId !== expectedCustomerId || parsed.userId !== expectedUserId) {
+      throw new BadRequestError('Meta Embedded Signup OAuth state does not match current session');
+    }
+  }
+
+  async getWhatsAppStatus(customerId: string) {
+    const prisma = this.getPrisma();
+    const accounts = await prisma.channelAccount.findMany({
+      where: { customerId, channelType: 'WhatsApp' },
+      orderBy: { updatedAt: 'desc' },
+      select: SAFE_CHANNEL_SELECT,
+    });
+    return {
+      connectedCount: accounts.filter((a) => a.status === 'connected').length,
+      accounts,
+    };
+  }
 
   async list(customerId: string) {
     const prisma = this.getPrisma();
@@ -178,6 +272,10 @@ export class ChannelsService {
     dto: EmbeddedSignupWhatsAppDto,
     actor: ChannelActorContext
   ) {
+    if (dto.state) {
+      this.verifyEmbeddedSignupState(dto.state, customerId, actor.userId);
+    }
+
     const prisma = this.getPrisma();
     const oauthRes = await this.metaClient.exchangeOAuthCode({
       code: dto.code,
@@ -204,6 +302,22 @@ export class ChannelsService {
     const debug = await this.metaClient.debugToken({ inputToken: accessToken });
     if (debug.is_valid === false) {
       throw new BadRequestError('Meta access token returned by Embedded Signup is invalid');
+    }
+    if (this.env.META_APP_ID && debug.app_id && debug.app_id !== this.env.META_APP_ID) {
+      throw new BadRequestError('Meta access token does not belong to the configured Meta App');
+    }
+    if (Array.isArray(debug.scopes) && debug.scopes.length > 0) {
+      const hasWaScope =
+        debug.scopes.includes('whatsapp_business_management') ||
+        debug.scopes.includes('whatsapp_business_messaging');
+      if (!hasWaScope) {
+        throw new BadRequestError(
+          'Meta access token is missing required WhatsApp Business permissions'
+        );
+      }
+    }
+    if (debug.type?.toUpperCase() === 'SYSTEM_USER') {
+      tokenType = 'system_user';
     }
 
     const granularWabaId =
@@ -235,10 +349,41 @@ export class ChannelsService {
       throw new BadRequestError('No WhatsApp phone number found on the selected WABA');
     }
 
+    let resolvedBusinessPortfolioId = dto.businessPortfolioId ?? null;
+    if (!resolvedBusinessPortfolioId && typeof this.metaClient.getWabaDetails === 'function') {
+      const wabaDetails = await this.metaClient
+        .getWabaDetails({ wabaId: resolvedWabaId, accessToken })
+        .catch(() => null);
+      if (wabaDetails?.owner_business_info?.id) {
+        resolvedBusinessPortfolioId = wabaDetails.owner_business_info.id;
+      }
+    }
+
+    const isCoexistence =
+      dto.onboardingEvent === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING' ||
+      dto.onboardingMode === 'COEXISTENCE' ||
+      matchedPhone?.is_on_biz_app === true ||
+      matchedPhone?.platform_type === 'CLOUD_API_COEXISTENCE';
+
     const subRes = await this.metaClient.subscribeWabaWebhook({
       wabaId: resolvedWabaId,
       accessToken,
     });
+
+    if (isCoexistence && this.env.NODE_ENV !== 'test') {
+      await Promise.allSettled([
+        this.metaClient.requestCoexistenceSync({
+          phoneNumberId: resolvedPhoneNumberId,
+          accessToken,
+          syncType: 'smb_app_state_sync',
+        }),
+        this.metaClient.requestCoexistenceSync({
+          phoneNumberId: resolvedPhoneNumberId,
+          accessToken,
+          syncType: 'history',
+        }),
+      ]);
+    }
 
     const tokenExpiresAt = debug.expires_at
       ? new Date(debug.expires_at * 1000)
@@ -275,13 +420,20 @@ export class ChannelsService {
         wabaId: resolvedWabaId,
         phoneNumberId: resolvedPhoneNumberId,
         metaUserId: debug.user_id ?? null,
-        businessPortfolioId: dto.businessPortfolioId ?? null,
+        businessPortfolioId: resolvedBusinessPortfolioId,
         tokenType,
         tokenExpiresAt,
         grantedScopes: (debug.scopes ?? []) as string[],
         webhookSubscribed: subRes.success,
         accessTokenEncrypted: encryptedToken,
         status: 'connected' as const,
+        onboardingMode: isCoexistence ? ('COEXISTENCE' as const) : ('CLOUD_API' as const),
+        isOnBizApp: isCoexistence,
+        coexistenceStatus: isCoexistence ? 'active' : null,
+        contactsSyncStatus: isCoexistence ? 'pending' : null,
+        historySyncStatus: isCoexistence ? 'pending' : null,
+        lastErrorCode: null,
+        lastErrorMessage: null,
         qualityRating: matchedPhone?.quality_rating ?? 'Green',
         messagingLimit: matchedPhone?.messaging_limit_tier ?? '1K/day',
         lastSyncedAt: now,
@@ -316,6 +468,8 @@ export class ChannelsService {
             phoneNumberId: channel.phoneNumberId,
             webhookSubscribed: channel.webhookSubscribed,
             metaUserId: channel.metaUserId,
+            onboardingMode: channel.onboardingMode,
+            isOnBizApp: channel.isOnBizApp,
           },
         },
       });
@@ -336,11 +490,24 @@ export class ChannelsService {
         channelType: 'WhatsApp',
         ...(dto.channelAccountId ? { id: dto.channelAccountId } : {}),
       },
-      select: { id: true },
+      select: { id: true, wabaId: true, accessTokenEncrypted: true },
     });
 
     if (!existing) {
       throw new NotFoundError('WhatsApp channel account not found');
+    }
+
+    if (existing.wabaId && existing.accessTokenEncrypted) {
+      try {
+        const token = decryptSecret(existing.accessTokenEncrypted, this.env);
+        if (token && typeof this.metaClient.unsubscribeWabaWebhook === 'function') {
+          await this.metaClient
+            .unsubscribeWabaWebhook({ wabaId: existing.wabaId, accessToken: token })
+            .catch(() => {});
+        }
+      } catch {
+        // Proceed with local disconnect even if token decryption/unsubscribe fails
+      }
     }
 
     return prisma.$transaction(async (tx) => {
@@ -348,6 +515,8 @@ export class ChannelsService {
         where: { id: existing.id },
         data: {
           status: 'disconnected',
+          webhookSubscribed: false,
+          coexistenceStatus: 'disconnected',
           accessTokenEncrypted: null,
         },
         select: SAFE_CHANNEL_SELECT,

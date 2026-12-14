@@ -32,6 +32,13 @@ export function createChannelsRouter(options: CreateChannelsRouterOptions = {}):
   router.use(authenticate, enforceTenantScope());
 
   router.get('/', asyncHandler(controller.list));
+  router.get('/whatsapp/status', asyncHandler(controller.getWhatsAppStatus));
+  router.get(
+    '/whatsapp/embedded-signup/session',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    channelConnectLimiter,
+    asyncHandler(controller.createEmbeddedSignupSession)
+  );
   router.post(
     '/whatsapp/connect',
     requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),

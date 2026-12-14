@@ -2,7 +2,10 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import { ACTIVE_ROLES, DASHBOARD_TIERS, type ActiveRole, type DashboardTier } from '../../common/constants/roles';
 import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { buildPaginationMeta, type paginationQuerySchema } from '../../common/utils/pagination';
+import { MetaGraphClient } from '../../common/services/metaGraphClient';
+import { decryptSecret } from '../../common/utils/crypto';
 import { getPrismaClient } from '../../config/database';
+import { getEnv, type AppEnv } from '../../config/env';
 import { enqueueMessageJob } from '../../queues';
 import { realtimeEmitter } from '../../realtime/socket';
 import { normalizeLeadPhoneE164 } from '../leads/sharedLead.utils';
@@ -22,7 +25,35 @@ export interface ConversationActorContext {
 }
 
 export class ConversationsService {
-  constructor(private readonly getPrisma: () => PrismaClient = getPrismaClient) {}
+  constructor(
+    private readonly getPrisma: () => PrismaClient = getPrismaClient,
+    private readonly env: AppEnv = getEnv(),
+    private readonly metaClient: MetaGraphClient = new MetaGraphClient(env)
+  ) {}
+
+  async downloadWhatsAppMedia(mediaId: string, actor: ConversationActorContext) {
+    if (!actor.tenantCustomerId) {
+      throw new BadRequestError('Tenant workspace context is required to fetch media');
+    }
+    const prisma = this.getPrisma();
+    const account = await prisma.channelAccount.findFirst({
+      where: {
+        customerId: actor.tenantCustomerId,
+        channelType: 'WhatsApp',
+        status: 'connected',
+      },
+      orderBy: { updatedAt: 'desc' },
+      select: { accessTokenEncrypted: true },
+    });
+
+    if (!account?.accessTokenEncrypted) {
+      throw new NotFoundError('Connected WhatsApp account not found for media download');
+    }
+
+    const accessToken = decryptSecret(account.accessTokenEncrypted, this.env);
+    const info = await this.metaClient.getWhatsAppMediaInfo({ mediaId, accessToken });
+    return this.metaClient.downloadWhatsAppMedia({ mediaUrl: info.url, accessToken });
+  }
 
   private buildScopedWhere(
     query: Partial<ListConversationsQuery>,
@@ -367,7 +398,7 @@ export class ConversationsService {
         where,
         skip,
         take: query.limit,
-        orderBy: { createdAt: 'asc' },
+        orderBy: [{ providerTimestamp: 'asc' }, { createdAt: 'asc' }],
         include: {
           senderUser: { select: { id: true, name: true, email: true } },
         },
@@ -403,10 +434,12 @@ export class ConversationsService {
           conversationId: conv.id,
           senderUserId: actor.userId,
           senderType: 'Agent',
+          origin: 'CRM_API',
           messageType: isNote ? 'note' : dto.messageType,
           body: dto.body,
           mediaUrl: dto.mediaUrl ?? null,
           mediaMimeType: dto.mediaMimeType ?? null,
+          providerTimestamp: now,
           status: isNote ? 'sent' : 'queued',
           isInternalNote: isNote,
         },

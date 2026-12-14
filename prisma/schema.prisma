@@ -69,6 +69,11 @@ enum ChannelStatus {
   connecting
 }
 
+enum ChannelOnboardingMode {
+  CLOUD_API
+  COEXISTENCE
+}
+
 enum MessageSenderType {
   Customer
   Agent
@@ -76,11 +81,26 @@ enum MessageSenderType {
   System
 }
 
+enum MessageOrigin {
+  CRM_API
+  WHATSAPP_BUSINESS_APP
+  CUSTOMER_INBOUND
+  HISTORY_SYNC
+}
+
 enum MessageType {
   text
   template
   image
   document
+  audio
+  video
+  sticker
+  interactive
+  location
+  contacts
+  reaction
+  unsupported
   note
 }
 
@@ -508,8 +528,15 @@ model ChannelAccount {
   webhookSubscribed    Boolean       @default(false)
   accessTokenEncrypted String?       @db.Text
   botTokenEncrypted    String?       @db.Text
-  status               ChannelStatus @default(disconnected)
-  qualityRating        String?       @db.VarChar(32)
+  status               ChannelStatus         @default(disconnected)
+  onboardingMode       ChannelOnboardingMode @default(CLOUD_API)
+  isOnBizApp           Boolean               @default(false)
+  coexistenceStatus    String?               @db.VarChar(32)
+  contactsSyncStatus   String?               @db.VarChar(32)
+  historySyncStatus    String?               @db.VarChar(32)
+  lastErrorCode        String?               @db.VarChar(64)
+  lastErrorMessage     String?               @db.VarChar(255)
+  qualityRating        String?               @db.VarChar(32)
   messagingLimit       String?       @db.VarChar(64)
   lastSyncedAt         DateTime?
   createdAt            DateTime      @default(now())
@@ -558,11 +585,14 @@ model Message {
   conversationId    String            @db.Uuid
   senderUserId      String?           @db.Uuid
   senderType        MessageSenderType
+  origin            MessageOrigin     @default(CRM_API)
   externalMessageId String?           @unique @db.VarChar(191)
   messageType       MessageType       @default(text)
   body              String            @db.Text
   mediaUrl          String?           @db.VarChar(512)
   mediaMimeType     String?           @db.VarChar(64)
+  metadata          Json?
+  providerTimestamp DateTime?
   status            MessageStatus     @default(queued)
   errorReason       String?           @db.VarChar(255)
   isInternalNote    Boolean           @default(false)
@@ -574,6 +604,7 @@ model Message {
   senderUser   User?        @relation(fields: [senderUserId], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
   @@index([customerId, conversationId, createdAt])
+  @@index([customerId, conversationId, providerTimestamp])
 }
 
 model WhatsAppTemplate {
