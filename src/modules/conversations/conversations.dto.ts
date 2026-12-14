@@ -32,11 +32,38 @@ export const updateConversationDtoSchema = z
     message: 'At least one field must be provided to update conversation',
   });
 
+export const ALLOWED_WHATSAPP_MEDIA_MIMES = [
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+  'audio/ogg',
+  'audio/mpeg',
+  'video/mp4',
+] as const;
+
+export const uploadMediaDtoSchema = z
+  .object({
+    fileName: z.string().trim().min(1).max(191),
+    mimeType: z.enum(ALLOWED_WHATSAPP_MEDIA_MIMES),
+    dataBase64: z.string().trim().min(4).max(22_000_000),
+  })
+  .strict();
+
 export const sendMessageDtoSchema = z
   .object({
     messageType: messageTypeEnum.default('text'),
     body: z.string().trim().min(1, 'Message body is required').max(4096),
-    mediaUrl: z.string().trim().url().max(512).nullable().optional(),
+    mediaUrl: z
+      .string()
+      .trim()
+      .max(512)
+      .refine(
+        (v) => /^https?:\/\//i.test(v) || v.startsWith('/api/v1/conversations/media/'),
+        'mediaUrl must be an HTTP(S) URL or internal WhatsApp media path'
+      )
+      .nullable()
+      .optional(),
     mediaMimeType: z.string().trim().max(64).nullable().optional(),
     isInternalNote: z.boolean().default(false),
   })
@@ -57,3 +84,4 @@ export type ListConversationsQuery = z.infer<typeof listConversationsQuerySchema
 export type CreateConversationDto = z.infer<typeof createConversationDtoSchema>;
 export type UpdateConversationDto = z.infer<typeof updateConversationDtoSchema>;
 export type SendMessageDto = z.infer<typeof sendMessageDtoSchema>;
+export type UploadMediaDto = z.infer<typeof uploadMediaDtoSchema>;

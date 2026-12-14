@@ -194,24 +194,32 @@ export class MetaGraphClient {
         },
       };
     } else if (params.type === 'image' && params.mediaUrl) {
+      const proxyMatch = params.mediaUrl.match(/\/conversations\/media\/([^/?#]+)$/);
+      const mediaObj = proxyMatch?.[1]
+        ? { id: decodeURIComponent(proxyMatch[1]) }
+        : { link: params.mediaUrl };
       payload = {
         messaging_product: 'whatsapp',
         recipient_type: 'individual',
         to,
         type: 'image',
         image: {
-          link: params.mediaUrl,
+          ...mediaObj,
           ...(params.body ? { caption: params.body } : {}),
         },
       };
     } else if (params.type === 'document' && params.mediaUrl) {
+      const proxyMatch = params.mediaUrl.match(/\/conversations\/media\/([^/?#]+)$/);
+      const mediaObj = proxyMatch?.[1]
+        ? { id: decodeURIComponent(proxyMatch[1]) }
+        : { link: params.mediaUrl };
       payload = {
         messaging_product: 'whatsapp',
         recipient_type: 'individual',
         to,
         type: 'document',
         document: {
-          link: params.mediaUrl,
+          ...mediaObj,
           ...(params.body ? { caption: params.body } : {}),
         },
       };

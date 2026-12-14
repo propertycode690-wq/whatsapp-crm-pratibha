@@ -45,6 +45,14 @@ export class CustomersService {
         skip,
         take: query.limit,
         orderBy: { createdAt: 'desc' },
+        include: {
+          _count: {
+            select: {
+              leads: { where: { deletedAt: null } },
+              contacts: { where: { deletedAt: null } },
+            },
+          },
+        },
       }),
       prisma.customer.count({ where }),
     ]);
@@ -59,6 +67,14 @@ export class CustomersService {
     const prisma = this.getPrisma();
     const customer = await prisma.customer.findFirst({
       where: { id, deletedAt: null },
+      include: {
+        _count: {
+          select: {
+            leads: { where: { deletedAt: null } },
+            contacts: { where: { deletedAt: null } },
+          },
+        },
+      },
     });
     if (!customer) {
       throw new NotFoundError('Customer workspace not found');

@@ -1,2 +1,0 @@
-[phases.setup]
-nixPkgs = ["nodejs_22", "openssl", "python3", "gcc", "gnumake"]

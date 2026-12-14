@@ -9,6 +9,7 @@ import {
   messageIdParamsSchema,
   sendMessageDtoSchema,
   updateConversationDtoSchema,
+  uploadMediaDtoSchema,
 } from './conversations.dto';
 import type {
   ConversationActorContext,
@@ -86,5 +87,12 @@ export class ConversationsController {
     res.setHeader('Content-Type', contentType);
     res.setHeader('Cache-Control', 'private, max-age=300');
     res.status(200).send(buffer);
+  };
+
+  uploadMedia = async (req: Request, res: Response): Promise<void> => {
+    const actor = getConversationActor(req);
+    const dto = uploadMediaDtoSchema.parse(req.body);
+    const uploaded = await this.conversationsService.uploadWhatsAppMedia(dto, actor);
+    sendSuccess(res, uploaded, 201);
   };
 }

@@ -34,6 +34,7 @@ export function createConversationsRouter(
 
   router.get('/', asyncHandler(controller.list));
   router.post('/', asyncHandler(controller.create));
+  router.post('/media', outboundMessageLimiter, asyncHandler(controller.uploadMedia));
   router.get('/media/:mediaId', asyncHandler(controller.getMedia));
   router.patch('/:id', asyncHandler(controller.update));
   router.get('/:id/messages', asyncHandler(controller.listMessages));

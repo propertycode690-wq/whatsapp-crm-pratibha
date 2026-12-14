@@ -15,6 +15,7 @@ import type {
   ListConversationsQuery,
   SendMessageDto,
   UpdateConversationDto,
+  UploadMediaDto,
 } from './conversations.dto';
 
 export interface ConversationActorContext {
@@ -53,6 +54,48 @@ export class ConversationsService {
     const accessToken = decryptSecret(account.accessTokenEncrypted, this.env);
     const info = await this.metaClient.getWhatsAppMediaInfo({ mediaId, accessToken });
     return this.metaClient.downloadWhatsAppMedia({ mediaUrl: info.url, accessToken });
+  }
+
+  async uploadWhatsAppMedia(dto: UploadMediaDto, actor: ConversationActorContext) {
+    if (!actor.tenantCustomerId) {
+      throw new BadRequestError('Tenant workspace context is required to upload media');
+    }
+    const cleanBase64 = dto.dataBase64.replace(/^data:[^;]+;base64,/i, '');
+    const fileBuffer = Buffer.from(cleanBase64, 'base64');
+    if (!fileBuffer.length || fileBuffer.length > 16 * 1024 * 1024) {
+      throw new BadRequestError('Media file must be between 1 byte and 16 MB');
+    }
+
+    const prisma = this.getPrisma();
+    const account = await prisma.channelAccount.findFirst({
+      where: {
+        customerId: actor.tenantCustomerId,
+        channelType: 'WhatsApp',
+        status: 'connected',
+      },
+      orderBy: { updatedAt: 'desc' },
+      select: { phoneNumberId: true, accessTokenEncrypted: true },
+    });
+
+    if (!account?.phoneNumberId || !account.accessTokenEncrypted) {
+      throw new NotFoundError('Connected WhatsApp account not found for media upload');
+    }
+
+    const accessToken = decryptSecret(account.accessTokenEncrypted, this.env);
+    const uploaded = await this.metaClient.uploadWhatsAppMedia({
+      phoneNumberId: account.phoneNumberId,
+      accessToken,
+      fileBuffer,
+      mimeType: dto.mimeType,
+      fileName: dto.fileName,
+    });
+
+    return {
+      mediaId: uploaded.mediaId,
+      mediaUrl: `/api/v1/conversations/media/${encodeURIComponent(uploaded.mediaId)}`,
+      mimeType: dto.mimeType,
+      fileName: dto.fileName,
+    };
   }
 
   private buildScopedWhere(

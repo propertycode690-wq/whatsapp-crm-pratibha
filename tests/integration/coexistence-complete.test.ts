@@ -510,4 +510,50 @@ describe('WhatsApp Business App Coexistence — Complete End-to-End Integration'
     expect(res.headers['content-type']).toContain('image/png');
     expect(Buffer.from(res.body).toString('utf8')).toBe('PNG_BINARY_BYTES');
   });
+
+  it('uploads tenant-scoped WhatsApp media via POST /api/v1/conversations/media and rejects disallowed MIME types', async () => {
+    db.channelAccounts.push({
+      id: 'chan-media-up-1',
+      customerId: UUID_CUST_1,
+      channelType: 'WhatsApp',
+      status: 'connected',
+      phoneNumberId: 'pn-media-up-1',
+      accessTokenEncrypted: encryptSecret('EAAG_media_up_token', testEnv),
+    });
+
+    const fetchMock: typeof fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/pn-media-up-1/media')) {
+        return new Response(JSON.stringify({ id: 'meta-uploaded-987' }), { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    }) as typeof fetch;
+
+    const metaClient = new MetaGraphClient(testEnv, fetchMock);
+    const conversationsService = new ConversationsService(() => db.prisma, testEnv, metaClient);
+    const app = createApp({ env: testEnv, conversationsService });
+    const token1 = makeAdminToken(UUID_ADMIN_1, UUID_CUST_1, 'admin1@dorfi.com');
+
+    const badMimeRes = await request(app)
+      .post('/api/v1/conversations/media')
+      .set('Authorization', `Bearer ${token1}`)
+      .send({
+        fileName: 'evil.exe',
+        mimeType: 'application/x-msdownload',
+        dataBase64: Buffer.from('MZ').toString('base64'),
+      });
+    expect(badMimeRes.status).toBe(400);
+
+    const okRes = await request(app)
+      .post('/api/v1/conversations/media')
+      .set('Authorization', `Bearer ${token1}`)
+      .send({
+        fileName: 'brochure.pdf',
+        mimeType: 'application/pdf',
+        dataBase64: Buffer.from('%PDF-1.4 sample').toString('base64'),
+      });
+    expect(okRes.status).toBe(201);
+    expect(okRes.body.data.mediaId).toBe('meta-uploaded-987');
+    expect(okRes.body.data.mediaUrl).toBe('/api/v1/conversations/media/meta-uploaded-987');
+  });
 });
