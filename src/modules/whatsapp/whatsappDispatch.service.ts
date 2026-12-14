@@ -308,8 +308,10 @@ export class WhatsAppDispatchService {
         customerId: params.customerId,
         conversationId: conversation.id,
         senderType: 'Agent',
+        origin: 'CRM_API',
         messageType: params.type === 'template' ? 'template' : 'text',
         body: params.body,
+        providerTimestamp: now,
         status: 'queued',
       },
     });

@@ -74,4 +74,17 @@ export class ConversationsController {
     const retried = await this.conversationsService.retryMessage(id, actor);
     sendSuccess(res, retried);
   };
+
+  getMedia = async (req: Request, res: Response): Promise<void> => {
+    const actor = getConversationActor(req);
+    const mediaId = String(req.params.mediaId || '').trim();
+    if (!mediaId || mediaId.length > 128) {
+      res.status(400).json({ success: false, error: { code: 'BAD_REQUEST', message: 'Invalid mediaId' } });
+      return;
+    }
+    const { buffer, contentType } = await this.conversationsService.downloadWhatsAppMedia(mediaId, actor);
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.status(200).send(buffer);
+  };
 }
