@@ -378,10 +378,10 @@ async function startServer() {
     process.exit(1);
   }
 
-  server.listen(env.PORT, () => {
+  server.listen(env.PORT, '0.0.0.0', () => {
     logger.info(
       { port: env.PORT, apiPrefix: env.API_PREFIX, nodeEnv: env.NODE_ENV },
-      `WhatsApp CRM backend listening on http://localhost:${env.PORT}`
+      `WhatsApp CRM backend listening on http://0.0.0.0:${env.PORT}`
     );
   });
 }
