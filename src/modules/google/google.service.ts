@@ -264,6 +264,35 @@ export class GoogleService {
       where: { id: searchId, customerId },
     });
     if (!search) throw new NotFoundError('Google search record not found');
+
+    const maxTimeSec = this.env.GOOGLE_SCRAPER_MAX_TIME_SEC ?? 180;
+    const staleThresholdMs = (maxTimeSec + 120) * 1000;
+    const createdAtMs =
+      search.createdAt instanceof Date
+        ? search.createdAt.getTime()
+        : new Date(search.createdAt).getTime();
+
+    if (
+      (search.status === 'Queued' || search.status === 'Working') &&
+      Number.isFinite(createdAtMs) &&
+      Date.now() - createdAtMs > staleThresholdMs
+    ) {
+      const reason = 'Extraction timed out or scraper worker restarted. Please try again.';
+      const completedAt = new Date();
+      await prisma.googlePlacesSearch
+        .updateMany({
+          where: { id: search.id, customerId, status: { in: ['Queued', 'Working'] } },
+          data: { status: 'Failed', errorReason: reason, completedAt },
+        })
+        .catch(() => {});
+      return {
+        ...search,
+        status: 'Failed',
+        errorReason: reason,
+        completedAt,
+      };
+    }
+
     return search;
   }
 
@@ -423,9 +452,22 @@ export class GoogleService {
     try {
       let markedWorking = false;
       let finalStatus: 'ok' | 'failed' | 'timeout' = 'timeout';
+      let consecutivePollErrors = 0;
 
       for (let attempt = 0; attempt < this.maxPollAttempts; attempt += 1) {
-        const jobInfo = await goClient.getJob(data.externalJobId);
+        let jobInfo: { status: string };
+        try {
+          jobInfo = await goClient.getJob(data.externalJobId);
+          consecutivePollErrors = 0;
+        } catch (pollErr) {
+          consecutivePollErrors += 1;
+          const msg = pollErr instanceof Error ? pollErr.message : String(pollErr);
+          if (msg.includes('(404)') || consecutivePollErrors >= 5) {
+            throw pollErr;
+          }
+          await sleep(this.pollIntervalMs);
+          continue;
+        }
         if (jobInfo.status === 'working' && !markedWorking) {
           markedWorking = true;
           await prisma.googlePlacesSearch.updateMany({

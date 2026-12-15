@@ -49,7 +49,7 @@ export function createHealthRouter(
     '/ready',
     asyncHandler(async (_req, res) => {
       const dependencies = await checkReadiness();
-      const isRedisRequired = Boolean(env.REDIS_URL);
+      const isRedisRequired = env.NODE_ENV === 'production';
       const isReady =
         dependencies.postgres.status === 'connected' &&
         (!isRedisRequired || dependencies.redis.status === 'connected');
