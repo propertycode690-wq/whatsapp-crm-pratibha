@@ -72,7 +72,14 @@ export function getAuthSecrets(env: AppEnv = getEnv()): AuthSecrets {
 }
 
 export function parseEnv(rawEnv: NodeJS.ProcessEnv): AppEnv {
-  return envSchema.parse(rawEnv);
+  const sanitizedEnv: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(rawEnv)) {
+    if (typeof value === 'string' && value.trim() === '') {
+      continue;
+    }
+    sanitizedEnv[key] = value;
+  }
+  return envSchema.parse(sanitizedEnv);
 }
 
 let cachedEnv: AppEnv | null = null;
