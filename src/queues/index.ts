@@ -115,14 +115,20 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
   configuredNodeEnv = env.NODE_ENV;
 
   if (!env.REDIS_URL) {
-    logger.warn('REDIS_URL not set; BullMQ queues disabled (using in-process async runner fallback)');
+    if (env.NODE_ENV === 'production') {
+      throw new Error('REDIS_URL is required in production so background jobs are never lost.');
+    }
+    logger.warn('REDIS_URL not set; BullMQ queues disabled (dev/test in-process async runner only)');
     return false;
   }
 
   const readiness = await checkRedisReadiness(env);
   if (readiness.status !== 'connected') {
     const message = `Redis readiness check failed (${readiness.status}): ${readiness.detail}`;
-    logger.warn(`${message}; falling back to in-process async runner`);
+    if (env.NODE_ENV === 'production') {
+      throw new Error(message);
+    }
+    logger.warn(`${message}; falling back to dev/test in-process async runner`);
     return false;
   }
 
@@ -330,9 +336,12 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
   return true;
 }
 
-function assertQueueAvailableInProduction(_queueName: string): void {
-  // Redis is optional: when REDIS_URL is not configured or unavailable,
-  // jobs gracefully fall back to the in-process async runner below.
+function assertQueueAvailableInProduction(queueName: string): void {
+  if (configuredNodeEnv === 'production') {
+    const err = new Error(`BullMQ queue "${queueName}" is unavailable because Redis is not initialized.`);
+    queueLogger?.error({ queue: queueName, err: err.message }, 'Refusing silent job drop in production');
+    throw err;
+  }
 }
 
 export async function enqueueMessageJob(data: OutboundMessageJobData): Promise<{ queued: boolean }> {

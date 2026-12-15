@@ -92,20 +92,6 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));
   app.use(createHttpLogger(logger));
 
-  app.get('/', (_req, res) => {
-    res.status(200).json({
-      success: true,
-      service: 'whatsappcrm-backend',
-      status: 'ok',
-      health: '/health',
-      docs: '/api/docs',
-    });
-  });
-
-  app.get('/favicon.ico', (_req, res) => {
-    res.status(204).end();
-  });
-
   const openApiSpec = buildOpenApiSpec(env);
   app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
 
