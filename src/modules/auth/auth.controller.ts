@@ -26,7 +26,7 @@ export class AuthController {
     const dto = loginDtoSchema.parse(req.body);
     const result = await this.authService.login(dto, getRequestMeta(req));
 
-    res.cookie(REFRESH_TOKEN_COOKIE_NAME, result.refreshToken, buildRefreshCookieOptions(this.env));
+    res.cookie(REFRESH_TOKEN_COOKIE_NAME, result.refreshToken, buildRefreshCookieOptions(this.env, req));
     sendSuccess(res, {
       accessToken: result.accessToken,
       user: result.user,
@@ -37,7 +37,7 @@ export class AuthController {
     const rawCookie = req.cookies?.[REFRESH_TOKEN_COOKIE_NAME] as string | undefined;
     const result = await this.authService.refresh(rawCookie, getRequestMeta(req));
 
-    res.cookie(REFRESH_TOKEN_COOKIE_NAME, result.refreshToken, buildRefreshCookieOptions(this.env));
+    res.cookie(REFRESH_TOKEN_COOKIE_NAME, result.refreshToken, buildRefreshCookieOptions(this.env, req));
     sendSuccess(res, {
       accessToken: result.accessToken,
       user: result.user,
@@ -48,7 +48,7 @@ export class AuthController {
     const rawCookie = req.cookies?.[REFRESH_TOKEN_COOKIE_NAME] as string | undefined;
     await this.authService.logout(rawCookie);
 
-    const cookieOptions = buildRefreshCookieOptions(this.env);
+    const cookieOptions = buildRefreshCookieOptions(this.env, req);
     res.clearCookie(REFRESH_TOKEN_COOKIE_NAME, {
       httpOnly: cookieOptions.httpOnly,
       secure: cookieOptions.secure,
@@ -82,7 +82,7 @@ export class AuthController {
     const dto = changePasswordDtoSchema.parse(req.body);
     await this.authService.changePassword(req.user.userId, dto, getRequestMeta(req));
 
-    const cookieOptions = buildRefreshCookieOptions(this.env);
+    const cookieOptions = buildRefreshCookieOptions(this.env, req);
     res.clearCookie(REFRESH_TOKEN_COOKIE_NAME, {
       httpOnly: cookieOptions.httpOnly,
       secure: cookieOptions.secure,
