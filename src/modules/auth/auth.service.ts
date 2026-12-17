@@ -93,22 +93,12 @@ function sanitizeUser(user: UserWithRelations): SanitizedUser {
   };
 }
 
-export function buildRefreshCookieOptions(
-  env: AppEnv,
-  req?: { secure?: boolean; headers?: Record<string, string | string[] | undefined> }
-): CookieOptions {
-  const forwardedProto = req?.headers?.['x-forwarded-proto'];
-  const protoHeader = Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto;
-  const isHttpsRequest = Boolean(req?.secure || protoHeader?.toLowerCase().includes('https'));
-  const isCrossSiteHttps =
-    env.NODE_ENV === 'production' ||
-    env.APP_PUBLIC_URL.startsWith('https://') ||
-    isHttpsRequest;
-
+export function buildRefreshCookieOptions(env: AppEnv): CookieOptions {
+  const isProd = env.NODE_ENV === 'production';
   return {
     httpOnly: true,
-    secure: isCrossSiteHttps,
-    sameSite: isCrossSiteHttps ? 'none' : 'lax',
+    secure: isProd,
+    sameSite: isProd ? 'none' : 'lax',
     path: `${env.API_PREFIX}/auth`,
     maxAge: env.JWT_REFRESH_TTL_DAYS * 24 * 60 * 60 * 1000,
   };
