@@ -41,6 +41,12 @@ export function buildOpenApiSpec(env: Pick<AppEnv, 'PORT' | 'API_PREFIX'>) {
           scheme: 'bearer',
           bearerFormat: 'JWT',
         },
+        apiKeyAuth: {
+          type: 'apiKey',
+          in: 'header',
+          name: 'X-API-Key',
+          description: 'Workspace API key generated from External Software Integrations (wcrm_live_...)',
+        },
       },
     },
     paths: {
@@ -456,6 +462,35 @@ export function buildOpenApiSpec(env: Pick<AppEnv, 'PORT' | 'API_PREFIX'>) {
       },
       [`${env.API_PREFIX}/google-places/search`]: {
         post: { tags: ['Integrations'], security: [{ bearerAuth: [] }], summary: 'Run official Google Places search', responses: { '201': { description: 'Search queued' } } },
+      },
+      [`${env.API_PREFIX}/external/contacts`]: {
+        post: {
+          tags: ['Contacts', 'Integrations'],
+          security: [{ apiKeyAuth: [] }],
+          summary: 'Manual push sync of contacts (name & phone) from external software',
+          description:
+            'Receives up to 500 contacts per request, normalizes phone numbers, creates new contacts with Consent_Pending, or updates existing contact names within the API key tenant.',
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                example: {
+                  contacts: [
+                    { name: 'Rahul Sharma', phone: '+919876543210' },
+                    { name: 'Amit Verma', phone: '+919812345678' },
+                  ],
+                },
+              },
+            },
+          },
+          responses: {
+            '200': { description: 'Batch processed (updates or partial success)' },
+            '201': { description: 'All contacts created successfully' },
+            '400': { description: 'Invalid request envelope' },
+            '401': { description: 'Missing, invalid, or revoked X-API-Key' },
+            '429': { description: 'Rate limit exceeded' },
+          },
+        },
       },
     },
   };

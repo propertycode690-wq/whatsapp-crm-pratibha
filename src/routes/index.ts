@@ -59,6 +59,8 @@ import {
 import type { GoogleService } from '../modules/google/google.service';
 import { createIngestRouter } from '../modules/ingest/ingest.routes';
 import type { IngestService } from '../modules/ingest/ingest.service';
+import { createExternalContactsRouter } from '../modules/external-contacts/externalContacts.routes';
+import type { ExternalContactsService } from '../modules/external-contacts/externalContacts.service';
 
 export interface CreateApiV1RouterOptions {
   env?: AppEnv;
@@ -84,6 +86,7 @@ export interface CreateApiV1RouterOptions {
   integrationsService?: IntegrationsService;
   googleService?: GoogleService;
   ingestService?: IngestService;
+  externalContactsService?: ExternalContactsService;
 }
 
 export function createApiV1Router(options: CreateApiV1RouterOptions = {}): Router {
@@ -219,6 +222,13 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): Route
   router.use(
     '/ingest',
     createIngestRouter({ env: options.env, ingestService: options.ingestService })
+  );
+  router.use(
+    '/external/contacts',
+    createExternalContactsRouter({
+      env: options.env,
+      externalContactsService: options.externalContactsService,
+    })
   );
 
   return router;

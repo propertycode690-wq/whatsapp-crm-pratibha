@@ -19,6 +19,7 @@ import type { ConversationsService } from './modules/conversations/conversations
 import type { CustomersService } from './modules/customers/customers.service';
 import type { GoogleService } from './modules/google/google.service';
 import type { IngestService } from './modules/ingest/ingest.service';
+import type { ExternalContactsService } from './modules/external-contacts/externalContacts.service';
 import type { IntegrationsService } from './modules/integrations/integrations.service';
 import type { LeadsService } from './modules/leads/leads.service';
 import type { NotificationsService } from './modules/notifications/notifications.service';
@@ -57,6 +58,7 @@ export interface CreateAppOptions {
   integrationsService?: IntegrationsService;
   googleService?: GoogleService;
   ingestService?: IngestService;
+  externalContactsService?: ExternalContactsService;
   registerTestRoutes?: (app: Express) => void;
 }
 
@@ -122,6 +124,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
       integrationsService: options.integrationsService,
       googleService: options.googleService,
       ingestService: options.ingestService,
+      externalContactsService: options.externalContactsService,
     })
   );
 
