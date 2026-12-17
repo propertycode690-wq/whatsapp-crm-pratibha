@@ -12,6 +12,7 @@ export function getRedisClient(env: Pick<AppEnv, 'REDIS_URL'>): Redis | null {
 
   if (!sharedRedis) {
     sharedRedis = new Redis(env.REDIS_URL, {
+      family: 0,
       maxRetriesPerRequest: null,
       enableReadyCheck: false,
       lazyConnect: true,
@@ -30,6 +31,7 @@ export function createBullRedisConnection(env: Pick<AppEnv, 'REDIS_URL'>): Redis
   }
 
   const client = new Redis(env.REDIS_URL, {
+    family: 0,
     maxRetriesPerRequest: null,
     enableReadyCheck: false,
   });

@@ -55,6 +55,7 @@ export interface AppointmentReminderTarget {
   counselorName?: string | null;
   scheduledDate: string;
   scheduledTime: string;
+  timezone?: string | null;
   status: string;
 }
 
@@ -79,7 +80,113 @@ const URGENT_TRANSACTIONAL_EVENTS = new Set([
   'payment.received',
 ]);
 
-export function parseAppointmentDateTime(scheduledDate: string, scheduledTime: string): Date | null {
+const FOLLOW_UP_EVENT_TYPES = new Set([
+  'lead.created',
+  'lead.followup',
+  'lead_followup',
+  'follow_up',
+  'followup',
+]);
+
+const TIMEZONE_DISPLAY_ALIASES: Record<string, string> = {
+  'GMT+5:30 (IST - India)': 'Asia/Kolkata',
+  'GMT+0:00 (UTC / London)': 'UTC',
+  'GMT+4:00 (GST - Dubai)': 'Asia/Dubai',
+  'GMT-5:00 (EST - New York)': 'America/New_York',
+  'GMT+8:00 (SGT / HKT)': 'Asia/Singapore',
+  'GMT+1:00 (CET - Berlin/Paris)': 'Europe/Berlin',
+};
+
+export function normalizeTimeZone(tz: string | null | undefined): string | null {
+  if (!tz || typeof tz !== 'string') return null;
+  const trimmed = tz.trim();
+  if (!trimmed) return null;
+  const mapped = TIMEZONE_DISPLAY_ALIASES[trimmed] ?? trimmed;
+  try {
+    Intl.DateTimeFormat('en-US', { timeZone: mapped });
+    return mapped;
+  } catch {
+    return null;
+  }
+}
+
+export function isValidTimeZone(tz: string | null | undefined): tz is string {
+  return normalizeTimeZone(tz) !== null;
+}
+
+export function getLocalPartsInTimeZone(
+  date: Date,
+  timeZone: string = 'UTC'
+): { year: number; month: number; day: number; hour: number; minute: number; second: number } {
+  const tz = normalizeTimeZone(timeZone) ?? 'UTC';
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  const parts = formatter.formatToParts(date);
+  const map: Record<string, number> = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') {
+      map[p.type] = Number(p.value);
+    }
+  }
+  const hour = map.hour ?? 0;
+  return {
+    year: map.year ?? date.getUTCFullYear(),
+    month: map.month ?? date.getUTCMonth() + 1,
+    day: map.day ?? date.getUTCDate(),
+    hour: hour === 24 ? 0 : hour,
+    minute: map.minute ?? 0,
+    second: map.second ?? 0,
+  };
+}
+
+export function zonedLocalToUtc(params: {
+  year: number;
+  month: number; // 1-12
+  day: number;
+  hour: number;
+  minute: number;
+  second?: number;
+  timeZone?: string;
+}): Date {
+  const tz = isValidTimeZone(params.timeZone) ? params.timeZone.trim() : 'UTC';
+  const second = params.second ?? 0;
+  const targetMs = Date.UTC(params.year, params.month - 1, params.day, params.hour, params.minute, second, 0);
+  if (tz === 'UTC') {
+    return new Date(targetMs);
+  }
+  // Iterative offset resolution handles DST transitions cleanly
+  let guessMs = targetMs;
+  for (let i = 0; i < 3; i += 1) {
+    const local = getLocalPartsInTimeZone(new Date(guessMs), tz);
+    const localAsUtc = Date.UTC(
+      local.year,
+      local.month - 1,
+      local.day,
+      local.hour,
+      local.minute,
+      local.second,
+      0
+    );
+    const diffMs = targetMs - localAsUtc;
+    if (diffMs === 0) break;
+    guessMs += diffMs;
+  }
+  return new Date(guessMs);
+}
+
+export function parseAppointmentDateTime(
+  scheduledDate: string,
+  scheduledTime: string,
+  timeZone: string = 'UTC'
+): Date | null {
   const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(scheduledDate.trim());
   if (!dateMatch) {
     const parsed = new Date(`${scheduledDate} ${scheduledTime}`);
@@ -87,7 +194,7 @@ export function parseAppointmentDateTime(scheduledDate: string, scheduledTime: s
   }
 
   const year = Number(dateMatch[1]);
-  const month = Number(dateMatch[2]) - 1;
+  const month = Number(dateMatch[2]);
   const day = Number(dateMatch[3]);
 
   let hours = 9;
@@ -101,23 +208,88 @@ export function parseAppointmentDateTime(scheduledDate: string, scheduledTime: s
     if (meridiem === 'AM' && hours === 12) hours = 0;
   }
 
-  const dt = new Date(Date.UTC(year, month, day, hours, minutes, 0, 0));
+  const dt = zonedLocalToUtc({
+    year,
+    month,
+    day,
+    hour: hours,
+    minute: minutes,
+    second: 0,
+    timeZone,
+  });
   return Number.isNaN(dt.getTime()) ? null : dt;
 }
 
-function isWithinQuietHours(quietHours: unknown, now: Date = new Date()): boolean {
+function normalizePhoneVariants(phone: string): string[] {
+  const trimmed = phone.trim();
+  const digits = trimmed.replace(/\D/g, '');
+  const variants = new Set<string>();
+  if (trimmed) variants.add(trimmed);
+  if (digits) {
+    variants.add(digits);
+    variants.add(`+${digits}`);
+  }
+  return Array.from(variants);
+}
+
+export function isWithinQuietHours(
+  quietHours: unknown,
+  now: Date = new Date(),
+  fallbackTimeZone: string = 'UTC'
+): boolean {
   if (!quietHours || typeof quietHours !== 'object') return false;
-  const qh = quietHours as { enabled?: boolean; startHour?: number; endHour?: number };
+  const qh = quietHours as {
+    enabled?: boolean;
+    startHour?: number;
+    endHour?: number;
+    timezone?: string;
+  };
   if (!qh.enabled) return false;
   const start = typeof qh.startHour === 'number' ? qh.startHour : 21;
   const end = typeof qh.endHour === 'number' ? qh.endHour : 9;
-  const hour = now.getUTCHours();
+  const tz = isValidTimeZone(qh.timezone) ? qh.timezone.trim() : fallbackTimeZone;
+  const hour = getLocalPartsInTimeZone(now, tz).hour;
 
   if (start === end) return false;
   if (start > end) {
     return hour >= start || hour < end;
   }
   return hour >= start && hour < end;
+}
+
+export function computeNextQuietHoursEndUtc(
+  quietHours: unknown,
+  now: Date = new Date(),
+  fallbackTimeZone: string = 'UTC'
+): Date {
+  const qh =
+    quietHours && typeof quietHours === 'object'
+      ? (quietHours as { startHour?: number; endHour?: number; timezone?: string })
+      : {};
+  const start = typeof qh.startHour === 'number' ? qh.startHour : 21;
+  const end = typeof qh.endHour === 'number' ? qh.endHour : 9;
+  const tz = isValidTimeZone(qh.timezone) ? qh.timezone.trim() : fallbackTimeZone;
+  const local = getLocalPartsInTimeZone(now, tz);
+
+  let addDays = 0;
+  if (start > end) {
+    if (local.hour >= start) {
+      addDays = 1;
+    }
+  } else if (local.hour >= end) {
+    addDays = 1;
+  }
+
+  const targetDateUtc = new Date(Date.UTC(local.year, local.month - 1, local.day + addDays));
+  return zonedLocalToUtc({
+    year: targetDateUtc.getUTCFullYear(),
+    month: targetDateUtc.getUTCMonth() + 1,
+    day: targetDateUtc.getUTCDate(),
+    hour: end,
+    minute: 0,
+    second: 0,
+    timeZone: tz,
+  });
 }
 
 function renderTemplateText(body: string, variables: Record<string, string>): string {
@@ -323,6 +495,149 @@ export class AutomationsService {
     return aliases.includes(rule.type);
   }
 
+  private async resolveTenantTimeZone(
+    prisma: PrismaClient,
+    customerId: string,
+    preferredTz?: string | null
+  ): Promise<string> {
+    if (isValidTimeZone(preferredTz)) {
+      return preferredTz.trim();
+    }
+    const customerModel = (prisma as unknown as {
+      customer?: { findFirst?: (args: unknown) => Promise<{ brandingConfig?: unknown } | null> };
+    }).customer;
+    if (typeof customerModel?.findFirst === 'function') {
+      const cust = await customerModel
+        .findFirst({
+          where: { id: customerId },
+          select: { brandingConfig: true },
+        })
+        .catch(() => null);
+      const cfg =
+        cust?.brandingConfig && typeof cust.brandingConfig === 'object'
+          ? (cust.brandingConfig as { timezone?: string })
+          : null;
+      if (isValidTimeZone(cfg?.timezone)) {
+        return cfg.timezone.trim();
+      }
+    }
+    return 'UTC';
+  }
+
+  private resolveRuleTimeZone(
+    rule: { quietHours?: unknown; schedule?: unknown; conditions?: unknown },
+    fallbackTimeZone: string
+  ): string {
+    const qhTz =
+      rule.quietHours && typeof rule.quietHours === 'object'
+        ? (rule.quietHours as { timezone?: string }).timezone
+        : undefined;
+    if (isValidTimeZone(qhTz)) return qhTz.trim();
+    const schedTz =
+      rule.schedule && typeof rule.schedule === 'object'
+        ? (rule.schedule as { timezone?: string }).timezone
+        : undefined;
+    if (isValidTimeZone(schedTz)) return schedTz.trim();
+    const condTz =
+      rule.conditions && typeof rule.conditions === 'object'
+        ? (rule.conditions as { timezone?: string }).timezone
+        : undefined;
+    if (isValidTimeZone(condTz)) return condTz.trim();
+    return fallbackTimeZone;
+  }
+
+  private async checkRecipientConsent(
+    prisma: PrismaClient,
+    params: { customerId: string; recipientPhone: string; contactId?: string }
+  ): Promise<{ allowed: boolean; reason: string }> {
+    const phoneVariants = normalizePhoneVariants(params.recipientPhone);
+
+    const convModel = (prisma as unknown as {
+      conversation?: { findFirst?: (args: unknown) => Promise<{ optedOut?: boolean } | null> };
+    }).conversation;
+    if (typeof convModel?.findFirst === 'function') {
+      for (const variant of phoneVariants) {
+        const conv = await convModel
+          .findFirst({
+            where: {
+              customerId: params.customerId,
+              channel: 'WhatsApp',
+              externalContactId: variant,
+            },
+            select: { optedOut: true },
+          })
+          .catch(() => null);
+        if (conv?.optedOut) {
+          return { allowed: false, reason: 'Skipped: Contact has opted out (STOP)' };
+        }
+      }
+    }
+
+    let matchedContact: { consentStatus?: string } | null = null;
+    const contactModel = (prisma as unknown as {
+      contact?: { findFirst?: (args: unknown) => Promise<{ consentStatus?: string } | null> };
+    }).contact;
+    if (typeof contactModel?.findFirst === 'function') {
+      if (params.contactId) {
+        matchedContact = await contactModel
+          .findFirst({
+            where: { id: params.contactId, customerId: params.customerId, deletedAt: null },
+            select: { consentStatus: true },
+          })
+          .catch(() => null);
+      }
+      if (!matchedContact) {
+        for (const variant of phoneVariants) {
+          const found = await contactModel
+            .findFirst({
+              where: { customerId: params.customerId, phone: variant, deletedAt: null },
+              select: { consentStatus: true },
+            })
+            .catch(() => null);
+          if (found) {
+            matchedContact = found;
+            break;
+          }
+        }
+      }
+    }
+
+    if (matchedContact?.consentStatus === 'Opted_Out') {
+      return { allowed: false, reason: 'Skipped: Contact has opted out' };
+    }
+    if (matchedContact?.consentStatus === 'Opted_In') {
+      return { allowed: true, reason: 'Opted_In' };
+    }
+
+    let matchedLead: { consentStatus?: string } | null = null;
+    const leadModel = (prisma as unknown as {
+      lead?: { findFirst?: (args: unknown) => Promise<{ consentStatus?: string } | null> };
+    }).lead;
+    if (typeof leadModel?.findFirst === 'function') {
+      for (const variant of phoneVariants) {
+        const found = await leadModel
+          .findFirst({
+            where: { customerId: params.customerId, phone: variant, deletedAt: null },
+            select: { consentStatus: true },
+          })
+          .catch(() => null);
+        if (found) {
+          matchedLead = found;
+          break;
+        }
+      }
+    }
+
+    if (matchedLead?.consentStatus === 'Opted_Out') {
+      return { allowed: false, reason: 'Skipped: Lead has opted out' };
+    }
+    if (matchedLead?.consentStatus === 'Opted_In') {
+      return { allowed: true, reason: 'Opted_In' };
+    }
+
+    return { allowed: false, reason: 'Skipped: Missing WhatsApp opt-in consent' };
+  }
+
   async executeAutomationForRecipient(params: {
     automationId: string;
     customerId: string;
@@ -331,7 +646,12 @@ export class AutomationsService {
     eventType?: string;
     duplicateKey?: string;
     variables?: Record<string, string>;
-  }): Promise<{ status: 'Success' | 'Failed' | 'Skipped'; reason: string }> {
+    contactId?: string;
+    appointmentId?: string;
+    invoiceId?: string;
+    now?: Date;
+    deferIfQuietHours?: boolean;
+  }): Promise<{ status: 'Success' | 'Failed' | 'Skipped'; reason: string; deferredFor?: Date }> {
     const prisma = this.getPrisma();
 
     if (params.duplicateKey) {
@@ -358,11 +678,60 @@ export class AutomationsService {
       return { status: 'Skipped', reason: 'Automation rule is not active' };
     }
 
+    const now = params.now ?? new Date();
+    const tenantTz = await this.resolveTenantTimeZone(prisma, params.customerId);
+    const effectiveTz = this.resolveRuleTimeZone(automation, tenantTz);
+
     if (
       params.eventType &&
       !URGENT_TRANSACTIONAL_EVENTS.has(params.eventType) &&
-      isWithinQuietHours(automation.quietHours)
+      isWithinQuietHours(automation.quietHours, now, effectiveTz)
     ) {
+      const deferredFor = computeNextQuietHoursEndUtc(automation.quietHours, now, effectiveTz);
+
+      if (
+        params.deferIfQuietHours !== false &&
+        typeof (prisma as unknown as { scheduledAutomationJob?: unknown })
+          .scheduledAutomationJob === 'object'
+      ) {
+        const existingPending = await prisma.scheduledAutomationJob
+          .findFirst({
+            where: {
+              customerId: params.customerId,
+              automationId: automation.id,
+              recipientPhone: params.recipientPhone,
+              eventType: params.eventType,
+              status: 'Pending',
+              scheduledFor: deferredFor,
+            },
+            select: { id: true },
+          })
+          .catch(() => null);
+
+        if (!existingPending) {
+          await prisma.scheduledAutomationJob
+            .create({
+              data: {
+                customerId: params.customerId,
+                automationId: automation.id,
+                appointmentId: params.appointmentId ?? null,
+                invoiceId: params.invoiceId ?? null,
+                contactId: params.contactId ?? null,
+                eventType: params.eventType,
+                recipientName: params.recipientName,
+                recipientPhone: params.recipientPhone,
+                scheduledFor: deferredFor,
+                status: 'Pending',
+                payload: {
+                  ...(params.variables ?? {}),
+                  timezone: effectiveTz,
+                },
+              },
+            })
+            .catch(() => {});
+        }
+      }
+
       await prisma.automationExecution.create({
         data: {
           customerId: params.customerId,
@@ -370,11 +739,31 @@ export class AutomationsService {
           recipientName: params.recipientName,
           recipientPhone: params.recipientPhone,
           status: 'Skipped',
-          reason: 'Deferred due to quiet hours window',
-          duplicateKey: params.duplicateKey ?? null,
+          reason: `Deferred due to quiet hours window until ${deferredFor.toISOString()}`,
+          duplicateKey: null,
         },
       });
-      return { status: 'Skipped', reason: 'Quiet hours active' };
+      return { status: 'Skipped', reason: 'Quiet hours active', deferredFor };
+    }
+
+    const consent = await this.checkRecipientConsent(prisma, {
+      customerId: params.customerId,
+      recipientPhone: params.recipientPhone,
+      contactId: params.contactId,
+    });
+    if (!consent.allowed) {
+      await prisma.automationExecution.create({
+        data: {
+          customerId: params.customerId,
+          automationId: automation.id,
+          recipientName: params.recipientName,
+          recipientPhone: params.recipientPhone,
+          status: 'Skipped',
+          reason: consent.reason.slice(0, 255),
+          duplicateKey: null,
+        },
+      });
+      return { status: 'Skipped', reason: consent.reason };
     }
 
     const vars: Record<string, string> = {
@@ -438,11 +827,14 @@ export class AutomationsService {
     return { status: execStatus, reason: execReason };
   }
 
-  async fireEventTrigger(input: FireEventTriggerInput): Promise<{
+  async fireEventTrigger(
+    input: FireEventTriggerInput & { now?: Date; deferIfQuietHours?: boolean }
+  ): Promise<{
     matchedRules: number;
     executed: number;
     skipped: number;
     failed: number;
+    deferredFor?: Date;
   }> {
     const prisma = this.getPrisma();
     const activeRules = await prisma.automation.findMany({
@@ -457,6 +849,7 @@ export class AutomationsService {
     let executed = 0;
     let skipped = 0;
     let failed = 0;
+    let deferredFor: Date | undefined;
 
     for (const rule of matching) {
       const dupKey = input.duplicateKey
@@ -470,11 +863,20 @@ export class AutomationsService {
         eventType: input.eventType,
         duplicateKey: dupKey,
         variables: input.variables,
+        contactId: input.contactId,
+        appointmentId: input.appointmentId,
+        invoiceId: input.invoiceId,
+        now: input.now,
+        deferIfQuietHours: input.deferIfQuietHours,
       });
 
       if (result.status === 'Success') executed += 1;
-      else if (result.status === 'Skipped') skipped += 1;
-      else failed += 1;
+      else if (result.status === 'Skipped') {
+        skipped += 1;
+        if (result.deferredFor && (!deferredFor || result.deferredFor < deferredFor)) {
+          deferredFor = result.deferredFor;
+        }
+      } else failed += 1;
     }
 
     return {
@@ -482,7 +884,62 @@ export class AutomationsService {
       executed,
       skipped,
       failed,
+      ...(deferredFor ? { deferredFor } : {}),
     };
+  }
+
+  async cancelPendingFollowUpsForLead(params: {
+    customerId: string;
+    phone: string;
+  }): Promise<number> {
+    const prisma = this.getPrisma();
+    if (
+      typeof (prisma as unknown as { scheduledAutomationJob?: unknown }).scheduledAutomationJob !==
+      'object'
+    ) {
+      return 0;
+    }
+
+    const variants = normalizePhoneVariants(params.phone);
+    if (variants.length === 0) return 0;
+
+    const contactIds: string[] = [];
+    const contactModel = (prisma as unknown as {
+      contact?: { findMany?: (args: unknown) => Promise<Array<{ id: string }>> };
+    }).contact;
+    if (typeof contactModel?.findMany === 'function') {
+      const contacts = await contactModel
+        .findMany({
+          where: {
+            customerId: params.customerId,
+            deletedAt: null,
+            phone: { in: variants },
+          },
+          select: { id: true },
+        })
+        .catch(() => []);
+      for (const c of contacts) {
+        if (c.id) contactIds.push(c.id);
+      }
+    }
+
+    const res = await prisma.scheduledAutomationJob.updateMany({
+      where: {
+        customerId: params.customerId,
+        status: 'Pending',
+        eventType: { in: Array.from(FOLLOW_UP_EVENT_TYPES) },
+        OR: [
+          { recipientPhone: { in: variants } },
+          ...(contactIds.length > 0 ? [{ contactId: { in: contactIds } }] : []),
+        ],
+      },
+      data: {
+        status: 'Cancelled',
+        cancelReason: 'Cancelled due to inbound lead reply',
+      },
+    });
+
+    return res.count;
   }
 
   async cancelAppointmentReminders(
@@ -529,9 +986,15 @@ export class AutomationsService {
       return { scheduledCount: 0 };
     }
 
+    const effectiveTz = await this.resolveTenantTimeZone(
+      prisma,
+      appointment.customerId,
+      appointment.timezone
+    );
     const appointmentAt = parseAppointmentDateTime(
       appointment.scheduledDate,
-      appointment.scheduledTime
+      appointment.scheduledTime,
+      effectiveTz
     );
     if (!appointmentAt) {
       return { scheduledCount: 0 };
@@ -540,8 +1003,16 @@ export class AutomationsService {
     const now = options.now ?? new Date();
     const oneDayBefore = new Date(appointmentAt.getTime() - 24 * 60 * 60 * 1000);
     const twoHoursBefore = new Date(appointmentAt.getTime() - 2 * 60 * 60 * 1000);
-    const morningOfDay = new Date(appointmentAt);
-    morningOfDay.setUTCHours(9, 0, 0, 0);
+    const localAppt = getLocalPartsInTimeZone(appointmentAt, effectiveTz);
+    const morningOfDay = zonedLocalToUtc({
+      year: localAppt.year,
+      month: localAppt.month,
+      day: localAppt.day,
+      hour: 9,
+      minute: 0,
+      second: 0,
+      timeZone: effectiveTz,
+    });
     const dayReminderAt =
       morningOfDay.getTime() < twoHoursBefore.getTime() ? morningOfDay : twoHoursBefore;
 
@@ -570,6 +1041,7 @@ export class AutomationsService {
             counselorName: appointment.counselorName ?? '',
             scheduledDate: appointment.scheduledDate,
             scheduledTime: appointment.scheduledTime,
+            timezone: effectiveTz,
           },
         },
       });
@@ -748,6 +1220,17 @@ export class AutomationsService {
       });
 
       for (const job of dueJobs) {
+        if (
+          typeof (prisma.scheduledAutomationJob as unknown as { updateMany?: unknown })
+            .updateMany === 'function'
+        ) {
+          const claimed = await prisma.scheduledAutomationJob.updateMany({
+            where: { id: job.id, status: 'Pending' },
+            data: { status: 'Processing' },
+          });
+          if (claimed.count === 0) continue;
+        }
+
         const payloadObj =
           job.payload && typeof job.payload === 'object'
             ? (job.payload as Record<string, string>)
@@ -761,6 +1244,8 @@ export class AutomationsService {
           appointmentId: job.appointmentId ?? undefined,
           invoiceId: job.invoiceId ?? undefined,
           contactId: job.contactId ?? undefined,
+          now,
+          deferIfQuietHours: false,
           duplicateKey: `${job.eventType}:${job.appointmentId || job.invoiceId || job.id}:${job.scheduledFor
             .toISOString()
             .slice(0, 13)}`,
@@ -772,33 +1257,39 @@ export class AutomationsService {
           },
         });
 
-        await prisma.scheduledAutomationJob.update({
-          where: { id: job.id },
-          data: {
-            status:
-              summary.executed > 0
-                ? 'Executed'
-                : summary.failed > 0
-                ? 'Failed'
-                : 'Skipped',
-            executedAt: new Date(),
-          },
-        });
+        if (summary.deferredFor && summary.executed === 0) {
+          await prisma.scheduledAutomationJob.update({
+            where: { id: job.id },
+            data: {
+              status: 'Pending',
+              scheduledFor: summary.deferredFor,
+            },
+          });
+        } else {
+          await prisma.scheduledAutomationJob.update({
+            where: { id: job.id },
+            data: {
+              status:
+                summary.executed > 0
+                  ? 'Executed'
+                  : summary.failed > 0
+                  ? 'Failed'
+                  : 'Skipped',
+              executedAt: new Date(),
+            },
+          });
+        }
         processedJobs += 1;
       }
     }
 
-    // Daily birthday check across contacts with dateOfBirth matching today's MM-DD
+    // Daily birthday check across contacts with dateOfBirth matching today's MM-DD in tenant timezone
     if (typeof (prisma as unknown as { contact?: unknown }).contact === 'object') {
-      const mm = now.getUTCMonth() + 1;
-      const dd = now.getUTCDate();
-      const yyyy = now.getUTCFullYear();
-
       const contactsWithDob = await prisma.contact.findMany({
         where: {
           deletedAt: null,
           dateOfBirth: { not: null },
-          consentStatus: { not: 'Opted_Out' },
+          consentStatus: 'Opted_In',
         },
         select: {
           id: true,
@@ -810,10 +1301,19 @@ export class AutomationsService {
         take: 500,
       });
 
+      const tzCache = new Map<string, string>();
       for (const contact of contactsWithDob) {
         if (!contact.dateOfBirth) continue;
+        let tenantTz = tzCache.get(contact.customerId);
+        if (!tenantTz) {
+          tenantTz = await this.resolveTenantTimeZone(prisma, contact.customerId);
+          tzCache.set(contact.customerId, tenantTz);
+        }
+        const localNow = getLocalPartsInTimeZone(now, tenantTz);
         const dob = new Date(contact.dateOfBirth);
-        if (dob.getUTCMonth() + 1 !== mm || dob.getUTCDate() !== dd) continue;
+        if (dob.getUTCMonth() + 1 !== localNow.month || dob.getUTCDate() !== localNow.day) {
+          continue;
+        }
 
         const res = await this.fireEventTrigger({
           customerId: contact.customerId,
@@ -821,7 +1321,8 @@ export class AutomationsService {
           recipientName: contact.name,
           recipientPhone: contact.phone,
           contactId: contact.id,
-          duplicateKey: `birthday:${contact.id}:${yyyy}`,
+          now,
+          duplicateKey: `birthday:${contact.id}:${localNow.year}`,
           variables: { name: contact.name },
         });
         birthdaysTriggered += res.executed;

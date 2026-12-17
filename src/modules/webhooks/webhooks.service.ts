@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { Prisma, PrismaClient } from '@prisma/client';
+import type { Prisma, PrismaClient, TemplateCategory, TemplateStatus } from '@prisma/client';
 import { z } from 'zod';
 import { BadRequestError, ForbiddenError, UnauthorizedError } from '../../common/errors/AppError';
 import { getPrismaClient } from '../../config/database';
@@ -94,6 +94,15 @@ interface MetaWebhookPayload {
           status?: string;
           errors?: Array<{ title?: string; message?: string }>;
         }>;
+        // message_template_status_update & template_category_update
+        message_template_id?: string | number;
+        message_template_name?: string;
+        message_template_language?: string;
+        reason?: string;
+        other_info?: { title?: string; description?: string };
+        previous_category?: string;
+        new_category?: string;
+        category?: string;
         leadgen_id?: string;
         form_id?: string;
         ad_id?: string;
@@ -298,6 +307,7 @@ function extractWhatsAppMessageContent(msg: MetaWhatsAppRawMessage): {
 
 export class WebhooksService {
   private onInboundMessage?: (payload: InboundMessageHookPayload) => Promise<void>;
+  private onInboundReply?: (payload: { customerId: string; phone: string }) => Promise<void>;
   private onMetaLeadGen?: (payload: MetaLeadGenHookPayload) => Promise<void>;
   private onInstagramComment?: (payload: InstagramCommentHookPayload) => Promise<void>;
 
@@ -310,6 +320,12 @@ export class WebhooksService {
     handler: (payload: InboundMessageHookPayload) => Promise<void>
   ): void {
     this.onInboundMessage = handler;
+  }
+
+  setInboundReplyHandler(
+    handler: (payload: { customerId: string; phone: string }) => Promise<void>
+  ): void {
+    this.onInboundReply = handler;
   }
 
   setMetaLeadGenHandler(handler: (payload: MetaLeadGenHookPayload) => Promise<void>): void {
@@ -551,6 +567,7 @@ export class WebhooksService {
     let processedStatuses = 0;
     let processedLeadGen = 0;
     let processedComments = 0;
+    let processedTemplateUpdates = 0;
 
     for (const entry of payload.entry ?? []) {
       for (const change of entry.changes ?? []) {
@@ -581,6 +598,22 @@ export class WebhooksService {
             }).catch(() => {});
           }
           processedComments += 1;
+          continue;
+        }
+
+        if (
+          change.field === 'message_template_status_update' ||
+          change.field === 'template_category_update'
+        ) {
+          const updated = await this.handleTemplateWebhookUpdate(
+            prisma,
+            entry.id ? String(entry.id).trim() : '',
+            value,
+            change.field
+          );
+          if (updated) {
+            processedTemplateUpdates += 1;
+          }
           continue;
         }
 
@@ -1082,6 +1115,13 @@ export class WebhooksService {
               conversation
             );
 
+            if (this.onInboundReply && !isOptOut) {
+              await this.onInboundReply({
+                customerId: channelAccount.customerId,
+                phone: msg.from,
+              }).catch(() => {});
+            }
+
             if (
               this.onInboundMessage &&
               !isOptOut &&
@@ -1180,6 +1220,279 @@ export class WebhooksService {
       processedStatuses,
       processedLeadGen,
       processedComments,
+      processedTemplateUpdates,
     };
+  }
+
+  private mapTemplateStatusEvent(eventName: string): {
+    status: TemplateStatus;
+    shouldPauseAutomations: boolean;
+  } | null {
+    if (!eventName) return null;
+    if (eventName === 'APPROVED' || eventName === 'REINSTATED') {
+      return { status: 'Approved', shouldPauseAutomations: false };
+    }
+    if (
+      eventName === 'REJECTED' ||
+      eventName === 'DISABLED' ||
+      eventName === 'PENDING_DELETION'
+    ) {
+      return { status: 'Rejected', shouldPauseAutomations: true };
+    }
+    if (eventName === 'PAUSED') {
+      return { status: 'Pending', shouldPauseAutomations: true };
+    }
+    if (
+      eventName === 'PENDING' ||
+      eventName === 'IN_APPEAL' ||
+      eventName === 'FLAGGED'
+    ) {
+      return { status: 'Pending', shouldPauseAutomations: false };
+    }
+    return null;
+  }
+
+  private mapTemplateCategoryValue(rawCategory: string | undefined): TemplateCategory | null {
+    const normalized = String(rawCategory || '').toUpperCase().trim();
+    if (normalized === 'UTILITY') return 'Utility';
+    if (normalized === 'AUTHENTICATION') return 'Authentication';
+    if (normalized === 'MARKETING') return 'Marketing';
+    return null;
+  }
+
+  private async pauseAutomationsForTemplate(
+    prisma: PrismaClient,
+    customerId: string,
+    templateId: string
+  ): Promise<number> {
+    if (
+      typeof (prisma as unknown as { automation?: { updateMany?: unknown } }).automation
+        ?.updateMany !== 'function'
+    ) {
+      return 0;
+    }
+    const res = await prisma.automation.updateMany({
+      where: {
+        customerId,
+        templateId,
+        status: 'Active',
+        deletedAt: null,
+      },
+      data: {
+        status: 'Paused',
+      },
+    });
+    if (res.count > 0) {
+      realtimeEmitter.emitToTenant(customerId, 'automation:updated', {
+        templateId,
+        status: 'Paused',
+        pausedCount: res.count,
+      });
+    }
+    return res.count;
+  }
+
+  private async notifyTemplateAdmin(
+    prisma: PrismaClient,
+    customerId: string,
+    title: string,
+    message: string,
+    type: 'info' | 'warning'
+  ): Promise<void> {
+    if (
+      typeof (prisma as unknown as { notification?: { create?: unknown } }).notification?.create !==
+      'function'
+    ) {
+      return;
+    }
+    await prisma.notification
+      .create({
+        data: {
+          customerId,
+          targetRole: 'CUSTOMER_ADMIN',
+          title: title.slice(0, 191),
+          message: message.slice(0, 500),
+          type,
+        },
+      })
+      .catch(() => {});
+  }
+
+  private async handleTemplateWebhookUpdate(
+    prisma: PrismaClient,
+    wabaId: string,
+    value: NonNullable<NonNullable<MetaWebhookPayload['entry']>[number]['changes']>[number]['value'],
+    field: 'message_template_status_update' | 'template_category_update'
+  ): Promise<boolean> {
+    if (!wabaId || !value) return false;
+
+    const metaTemplateId =
+      value.message_template_id !== undefined && value.message_template_id !== null
+        ? String(value.message_template_id).trim()
+        : '';
+    const templateName = value.message_template_name
+      ? String(value.message_template_name).trim()
+      : '';
+    const templateLanguage = value.message_template_language
+      ? String(value.message_template_language).trim()
+      : '';
+
+    if (!metaTemplateId && !templateName) return false;
+
+    const account = await prisma.channelAccount.findFirst({
+      where: {
+        channelType: 'WhatsApp',
+        wabaId,
+      },
+      orderBy: { updatedAt: 'desc' },
+      select: { id: true, customerId: true },
+    });
+    if (!account) return false;
+
+    if (
+      typeof (prisma as unknown as { whatsAppTemplate?: { findFirst?: unknown } })
+        .whatsAppTemplate?.findFirst !== 'function'
+    ) {
+      return false;
+    }
+
+    let template = metaTemplateId
+      ? await prisma.whatsAppTemplate.findFirst({
+          where: {
+            customerId: account.customerId,
+            metaTemplateId,
+            deletedAt: null,
+          },
+          select: {
+            id: true,
+            name: true,
+            language: true,
+            category: true,
+            status: true,
+            metaTemplateId: true,
+          },
+        })
+      : null;
+
+    if (!template && templateName) {
+      template = await prisma.whatsAppTemplate.findFirst({
+        where: {
+          customerId: account.customerId,
+          name: templateName,
+          ...(templateLanguage ? { language: templateLanguage } : {}),
+          deletedAt: null,
+        },
+        select: {
+          id: true,
+          name: true,
+          language: true,
+          category: true,
+          status: true,
+          metaTemplateId: true,
+        },
+      });
+    }
+
+    if (!template) return false;
+
+    if (field === 'message_template_status_update') {
+      const eventName = String(value.event || '').toUpperCase().trim();
+      const mapped = this.mapTemplateStatusEvent(eventName);
+      if (!mapped) return false;
+
+      const rawReason =
+        value.other_info?.description ||
+        value.other_info?.title ||
+        (value.reason && value.reason.toUpperCase() !== 'NONE' ? value.reason : '') ||
+        '';
+      const rejectionReason = mapped.shouldPauseAutomations
+        ? (rawReason || `Meta template status: ${eventName}`).slice(0, 255)
+        : mapped.status === 'Approved'
+        ? null
+        : undefined;
+
+      await prisma.whatsAppTemplate.update({
+        where: { id: template.id },
+        data: {
+          status: mapped.status,
+          ...(metaTemplateId && !template.metaTemplateId ? { metaTemplateId } : {}),
+          ...(rejectionReason !== undefined ? { rejectionReason } : {}),
+        },
+      });
+
+      const pausedCount = mapped.shouldPauseAutomations
+        ? await this.pauseAutomationsForTemplate(prisma, account.customerId, template.id)
+        : 0;
+
+      if (mapped.shouldPauseAutomations) {
+        const pauseNote =
+          pausedCount > 0 ? ` ${pausedCount} linked automation(s) were paused.` : '';
+        await this.notifyTemplateAdmin(
+          prisma,
+          account.customerId,
+          `WhatsApp Template ${eventName === 'PAUSED' ? 'Paused' : 'Rejected'}`,
+          `Template "${template.name}" (${template.language}) status updated to ${eventName}.${pauseNote}`,
+          'warning'
+        );
+      } else if (mapped.status === 'Approved') {
+        await this.notifyTemplateAdmin(
+          prisma,
+          account.customerId,
+          'WhatsApp Template Approved',
+          `Template "${template.name}" (${template.language}) was approved by Meta.`,
+          'info'
+        );
+      }
+
+      realtimeEmitter.emitToTenant(account.customerId, 'template:status_updated', {
+        templateId: template.id,
+        status: mapped.status,
+        metaEvent: eventName,
+        pausedAutomations: pausedCount,
+      });
+
+      return true;
+    }
+
+    // field === 'template_category_update'
+    const nextCategory = this.mapTemplateCategoryValue(value.new_category ?? value.category);
+    if (!nextCategory) return false;
+
+    const prevCategory =
+      this.mapTemplateCategoryValue(value.previous_category) ?? template.category;
+    const categoryChanged = prevCategory !== nextCategory;
+
+    await prisma.whatsAppTemplate.update({
+      where: { id: template.id },
+      data: {
+        category: nextCategory,
+        ...(metaTemplateId && !template.metaTemplateId ? { metaTemplateId } : {}),
+      },
+    });
+
+    const pausedCount = categoryChanged
+      ? await this.pauseAutomationsForTemplate(prisma, account.customerId, template.id)
+      : 0;
+
+    if (categoryChanged) {
+      const pauseNote =
+        pausedCount > 0 ? ` ${pausedCount} linked automation(s) were paused for review.` : '';
+      await this.notifyTemplateAdmin(
+        prisma,
+        account.customerId,
+        'WhatsApp Template Recategorised',
+        `Template "${template.name}" (${template.language}) category changed from ${prevCategory} to ${nextCategory}.${pauseNote}`,
+        'warning'
+      );
+    }
+
+    realtimeEmitter.emitToTenant(account.customerId, 'template:category_updated', {
+      templateId: template.id,
+      previousCategory: prevCategory,
+      category: nextCategory,
+      pausedAutomations: pausedCount,
+    });
+
+    return true;
   }
 }

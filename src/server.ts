@@ -60,6 +60,10 @@ webhooksService.setInboundMessageHandler(async (payload) => {
   await aiAgentService.handleInboundWhatsAppMessage(payload);
 });
 
+webhooksService.setInboundReplyHandler(async (payload) => {
+  await automationsService.cancelPendingFollowUpsForLead(payload);
+});
+
 webhooksService.setMetaLeadGenHandler(async (leadGen) => {
   await enqueueMetaLeadGenJob(leadGen);
 });
