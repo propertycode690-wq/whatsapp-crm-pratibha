@@ -18,6 +18,16 @@ export interface InboundMessageHookPayload {
   optedOut: boolean;
 }
 
+export interface InboundTelegramMessageHookPayload {
+  customerId: string;
+  channelAccountId: string;
+  conversationId: string;
+  chatId: string;
+  bodyText: string;
+  aiPaused: boolean;
+  optedOut: boolean;
+}
+
 export interface MetaLeadGenHookPayload {
   pageId?: string;
   adId?: string;
@@ -308,6 +318,7 @@ function extractWhatsAppMessageContent(msg: MetaWhatsAppRawMessage): {
 
 export class WebhooksService {
   private onInboundMessage?: (payload: InboundMessageHookPayload) => Promise<void>;
+  private onInboundTelegramMessage?: (payload: InboundTelegramMessageHookPayload) => Promise<void>;
   private onInboundReply?: (payload: { customerId: string; phone: string }) => Promise<void>;
   private onMetaLeadGen?: (payload: MetaLeadGenHookPayload) => Promise<void>;
   private onInstagramComment?: (payload: InstagramCommentHookPayload) => Promise<void>;
@@ -321,6 +332,12 @@ export class WebhooksService {
     handler: (payload: InboundMessageHookPayload) => Promise<void>
   ): void {
     this.onInboundMessage = handler;
+  }
+
+  setInboundTelegramMessageHandler(
+    handler: (payload: InboundTelegramMessageHookPayload) => Promise<void>
+  ): void {
+    this.onInboundTelegramMessage = handler;
   }
 
   setInboundReplyHandler(
@@ -1643,7 +1660,7 @@ export class WebhooksService {
     }
 
     const now = new Date();
-    let action: 'subscribed' | 'opted_out' | 'blocked' | 'ignored' = 'ignored';
+    let action: 'subscribed' | 'opted_out' | 'blocked' | 'ignored' | 'message_received' = 'ignored';
     let chatId: string | null = null;
 
     const markSubscriberOptedOut = async (targetChatId: string, preview: string) => {
@@ -1776,6 +1793,109 @@ export class WebhooksService {
         } else if (/^\/stop(\s|$|@)/i.test(text)) {
           await markSubscriberOptedOut(chatId, text);
           action = 'opted_out';
+        } else {
+          const userInfo = update.message.from ?? update.message.chat;
+          const fullName = [userInfo.first_name, userInfo.last_name].filter(Boolean).join(' ').trim();
+          const displayName = (
+            fullName ||
+            (userInfo.username ? `@${userInfo.username.replace(/^@/, '')}` : `Telegram User (${chatId})`)
+          ).slice(0, 191);
+
+          const conversation = await prisma.conversation.upsert({
+            where: {
+              customerId_channel_externalContactId: {
+                customerId: channelAccount.customerId,
+                channel: 'Telegram',
+                externalContactId: chatId,
+              },
+            },
+            update: {
+              channelAccountId: channelAccount.id,
+              lastInboundAt: now,
+              lastMessageAt: now,
+              lastMessagePreview: text.slice(0, 255),
+            },
+            create: {
+              customerId: channelAccount.customerId,
+              channelAccountId: channelAccount.id,
+              channel: 'Telegram',
+              externalContactId: chatId,
+              optedOut: false,
+              lastInboundAt: now,
+              lastMessageAt: now,
+              lastMessagePreview: text.slice(0, 255),
+            },
+          });
+
+          const existingContact = await prisma.contact.findFirst({
+            where: {
+              customerId: channelAccount.customerId,
+              channel: 'Telegram',
+              phone: { in: [tgPhone, chatId] },
+              deletedAt: null,
+            },
+            select: { id: true },
+          });
+
+          if (existingContact) {
+            await prisma.contact.update({
+              where: { id: existingContact.id },
+              data: {
+                name: displayName,
+                lastContactedAt: now,
+              },
+            });
+          } else {
+            await prisma.contact.create({
+              data: {
+                customerId: channelAccount.customerId,
+                channel: 'Telegram',
+                name: displayName,
+                phone: tgPhone,
+                source: 'Telegram',
+                consentStatus: 'Consent_Pending',
+                lastContactedAt: now,
+              },
+            });
+          }
+
+          if (
+            typeof (prisma as unknown as { message?: { create?: unknown } }).message?.create === 'function'
+          ) {
+            const externalMessageId =
+              update.message.message_id !== undefined
+                ? `tg:${channelAccount.id}:${String(update.message.message_id)}`
+                : undefined;
+            await prisma.message
+              .create({
+                data: {
+                  customerId: channelAccount.customerId,
+                  conversationId: conversation.id,
+                  senderType: 'Customer',
+                  origin: 'CUSTOMER_INBOUND',
+                  ...(externalMessageId ? { externalMessageId } : {}),
+                  messageType: 'text',
+                  body: text,
+                  providerTimestamp: now,
+                  status: 'delivered',
+                },
+              })
+              .catch(() => {});
+          }
+
+          action = 'message_received';
+
+          if (this.onInboundTelegramMessage && !conversation.optedOut) {
+            await this.onInboundTelegramMessage({
+              customerId: channelAccount.customerId,
+              channelAccountId: channelAccount.id,
+              conversationId: conversation.id,
+              chatId,
+              bodyText: text,
+              aiPaused: Boolean(conversation.aiPaused),
+              optedOut: Boolean(conversation.optedOut),
+            }).catch(() => {});
+          }
         }
       }
 

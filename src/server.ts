@@ -64,6 +64,10 @@ webhooksService.setInboundMessageHandler(async (payload) => {
   await aiAgentService.handleInboundWhatsAppMessage(payload);
 });
 
+webhooksService.setInboundTelegramMessageHandler(async (payload) => {
+  await aiAgentService.handleInboundTelegramMessage(payload);
+});
+
 webhooksService.setInboundReplyHandler(async (payload) => {
   await automationsService.cancelPendingFollowUpsForLead(payload);
 });
