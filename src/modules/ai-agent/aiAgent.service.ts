@@ -11,6 +11,7 @@ import { TelegramBotClient } from '../../common/services/telegramBotClient';
 import { decryptSecret } from '../../common/utils/crypto';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
+import { realtimeEmitter } from '../../realtime/socket';
 import { upsertSharedLeadSafe } from '../leads/sharedLead.utils';
 import type { WhatsAppDispatchService } from '../whatsapp/whatsappDispatch.service';
 import type { InboundMessageHookPayload } from '../webhooks/webhooks.service';
@@ -838,7 +839,7 @@ export class AiAgentService {
         'function'
       ) {
         const now = new Date();
-        await prisma.message
+        const createdAiMsg = await prisma.message
           .create({
             data: {
               customerId: payload.customerId,
@@ -852,8 +853,8 @@ export class AiAgentService {
               status: 'sent',
             },
           })
-          .catch(() => {});
-        await prisma.conversation
+          .catch(() => null);
+        const updatedConv = await prisma.conversation
           .update({
             where: { id: payload.conversationId },
             data: {
@@ -861,7 +862,13 @@ export class AiAgentService {
               lastMessageAt: now,
             },
           })
-          .catch(() => {});
+          .catch(() => null);
+        if (createdAiMsg) {
+          realtimeEmitter.emitToTenant(payload.customerId, 'conversation:message', createdAiMsg);
+        }
+        if (updatedConv) {
+          realtimeEmitter.emitToTenant(payload.customerId, 'conversation:updated', updatedConv);
+        }
       }
 
       if (hasLogTable) {

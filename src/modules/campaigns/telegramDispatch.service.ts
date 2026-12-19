@@ -7,6 +7,7 @@ import { decryptSecret } from '../../common/utils/crypto';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { getRedisClient } from '../../config/redis';
+import { realtimeEmitter } from '../../realtime/socket';
 
 export interface TelegramRateLimitRedis {
   status?: string;
@@ -578,7 +579,7 @@ export class TelegramDispatchService {
         conv.externalContactId,
         message.body
       );
-      await prisma.message.update({
+      const updatedMsg = await prisma.message.update({
         where: { id: message.id },
         data: {
           status: 'sent',
@@ -587,15 +588,17 @@ export class TelegramDispatchService {
           errorReason: null,
         },
       });
+      realtimeEmitter.emitToTenant(conv.customerId, 'conversation:message', updatedMsg);
     } catch (err) {
       const reason = err instanceof Error ? err.message : 'Telegram sendMessage failed';
-      await prisma.message.update({
+      const failedMsg = await prisma.message.update({
         where: { id: message.id },
         data: {
           status: 'failed',
           errorReason: reason.slice(0, 500),
         },
       });
+      realtimeEmitter.emitToTenant(conv.customerId, 'conversation:message', failedMsg);
       throw err;
     }
   }

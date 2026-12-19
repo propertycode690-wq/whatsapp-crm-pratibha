@@ -1814,6 +1814,7 @@ export class WebhooksService {
               lastInboundAt: now,
               lastMessageAt: now,
               lastMessagePreview: text.slice(0, 255),
+              unreadCount: { increment: 1 },
             },
             create: {
               customerId: channelAccount.customerId,
@@ -1866,7 +1867,7 @@ export class WebhooksService {
               update.message.message_id !== undefined
                 ? `tg:${channelAccount.id}:${String(update.message.message_id)}`
                 : undefined;
-            await prisma.message
+            const createdMsg = await prisma.message
               .create({
                 data: {
                   customerId: channelAccount.customerId,
@@ -1880,8 +1881,21 @@ export class WebhooksService {
                   status: 'delivered',
                 },
               })
-              .catch(() => {});
+              .catch(() => null);
+            if (createdMsg) {
+              realtimeEmitter.emitToTenant(
+                channelAccount.customerId,
+                'conversation:message',
+                createdMsg
+              );
+            }
           }
+
+          realtimeEmitter.emitToTenant(
+            channelAccount.customerId,
+            'conversation:updated',
+            conversation
+          );
 
           action = 'message_received';
 
