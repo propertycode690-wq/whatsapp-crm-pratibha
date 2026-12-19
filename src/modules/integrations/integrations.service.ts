@@ -2,10 +2,11 @@ import crypto from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
-import { BadRequestError, ConflictError, NotFoundError, UnauthorizedError } from '../../common/errors/AppError';
+import { BadRequestError, ConflictError, ForbiddenError, NotFoundError, UnauthorizedError } from '../../common/errors/AppError';
 import { GoogleAdsClient, GoogleAdsError } from '../../common/services/googleAdsClient';
 import { MetaGraphClient } from '../../common/services/metaGraphClient';
 import { decryptSecret, encryptSecret } from '../../common/utils/crypto';
+import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import type { AutomationsService } from '../automations/automations.service';
@@ -128,6 +129,26 @@ export const updateInstagramRuleDtoSchema = createInstagramRuleDtoSchema
     message: 'At least one field must be provided to update Instagram rule',
   });
 
+export const assignIntegrationLicenseDtoSchema = z
+  .object({
+    customerId: z.string().uuid(),
+    softwareName: z.string().trim().min(2).max(128).default('External Software'),
+    status: z.enum(['Active', 'Inactive']).default('Active'),
+    maxApiKeys: z.coerce.number().int().min(1).max(50).default(5),
+    expiresAt: z.string().datetime().nullable().optional(),
+    notes: z.string().trim().max(255).nullable().optional(),
+  })
+  .strict();
+
+export const listExternalMembershipsQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+  search: z.string().trim().max(128).optional(),
+  status: z.enum(['ACTIVE', 'EXPIRED', 'CANCELLED', 'PENDING']).optional(),
+  contactId: z.string().uuid().optional(),
+  customerId: z.string().uuid().optional(),
+});
+
 export interface IntegrationActorContext {
   userId: string;
   role: ActiveRole;
@@ -156,6 +177,217 @@ export class IntegrationsService {
       throw new BadRequestError('customerId is required');
     }
     return actor.tenantCustomerId;
+  }
+
+  private requireSuperAdmin(actor: IntegrationActorContext): void {
+    if (actor.role !== ACTIVE_ROLES.SUPER_ADMIN) {
+      throw new ForbiddenError('Only Super Admin can manage integration licenses');
+    }
+  }
+
+  // --- External Memberships (Read-Only Workspace Scoped) ---
+  async listExternalMemberships(
+    query: z.infer<typeof listExternalMembershipsQuerySchema>,
+    actor: IntegrationActorContext
+  ) {
+    const prisma = this.getPrisma();
+    const customerId = this.requireCustomerId(actor);
+    const skip = (query.page - 1) * query.limit;
+
+    const where: Prisma.ContactMembershipWhereInput = {
+      customerId,
+      ...(query.status ? { status: query.status } : {}),
+      ...(query.contactId ? { contactId: query.contactId } : {}),
+      ...(query.search
+        ? {
+            OR: [
+              { planName: { contains: query.search, mode: 'insensitive' } },
+              { externalId: { contains: query.search, mode: 'insensitive' } },
+              { contact: { name: { contains: query.search, mode: 'insensitive' } } },
+              { contact: { phone: { contains: query.search, mode: 'insensitive' } } },
+            ],
+          }
+        : {}),
+    };
+
+    const [items, total] = await Promise.all([
+      prisma.contactMembership.findMany({
+        where,
+        skip,
+        take: query.limit,
+        orderBy: { updatedAt: 'desc' },
+        include: {
+          contact: {
+            select: {
+              id: true,
+              name: true,
+              phone: true,
+              email: true,
+              externalId: true,
+            },
+          },
+        },
+      }),
+      prisma.contactMembership.count({ where }),
+    ]);
+
+    return {
+      items,
+      meta: buildPaginationMeta(total, query.page, query.limit),
+    };
+  }
+
+  // --- Super Admin Integration License Management ---
+  async listIntegrationLicenses(
+    actor: IntegrationActorContext,
+    filters: { customerId?: string; status?: 'Active' | 'Inactive' | 'Revoked' } = {}
+  ) {
+    this.requireSuperAdmin(actor);
+    const prisma = this.getPrisma();
+    return prisma.integrationLicense.findMany({
+      where: {
+        ...(filters.customerId ? { customerId: filters.customerId } : {}),
+        ...(filters.status ? { status: filters.status } : {}),
+      },
+      include: {
+        customer: {
+          select: {
+            id: true,
+            companyName: true,
+            workspaceCode: true,
+            status: true,
+          },
+        },
+      },
+      orderBy: { updatedAt: 'desc' },
+    });
+  }
+
+  async getIntegrationLicense(customerId: string, actor: IntegrationActorContext) {
+    if (actor.role !== ACTIVE_ROLES.SUPER_ADMIN && actor.tenantCustomerId !== customerId) {
+      throw new ForbiddenError('Cross-tenant integration license access denied');
+    }
+    const prisma = this.getPrisma();
+    const license = await prisma.integrationLicense.findUnique({
+      where: { customerId },
+      include: {
+        customer: {
+          select: {
+            id: true,
+            companyName: true,
+            workspaceCode: true,
+            status: true,
+          },
+        },
+      },
+    });
+    if (!license) {
+      return {
+        customerId,
+        assigned: false,
+        status: null,
+        isUsable: false,
+      };
+    }
+    const isExpired = Boolean(license.expiresAt && license.expiresAt <= new Date());
+    return {
+      ...license,
+      assigned: true,
+      isExpired,
+      isUsable:
+        license.status === 'Active' &&
+        !isExpired &&
+        license.customer?.status === 'Active',
+    };
+  }
+
+  async assignIntegrationLicense(
+    dto: z.infer<typeof assignIntegrationLicenseDtoSchema>,
+    actor: IntegrationActorContext
+  ) {
+    this.requireSuperAdmin(actor);
+    const prisma = this.getPrisma();
+    const customer = await prisma.customer.findFirst({
+      where: { id: dto.customerId, deletedAt: null },
+      select: { id: true },
+    });
+    if (!customer) {
+      throw new NotFoundError('Target workspace not found');
+    }
+
+    const now = new Date();
+    const expiresAt = dto.expiresAt ? new Date(dto.expiresAt) : null;
+    return prisma.integrationLicense.upsert({
+      where: { customerId: dto.customerId },
+      update: {
+        softwareName: dto.softwareName,
+        status: dto.status,
+        maxApiKeys: dto.maxApiKeys,
+        expiresAt,
+        notes: dto.notes ?? null,
+        assignedByUserId: actor.userId,
+        ...(dto.status === 'Active' ? { activatedAt: now, revokedAt: null } : { deactivatedAt: now }),
+      },
+      create: {
+        customerId: dto.customerId,
+        softwareName: dto.softwareName,
+        status: dto.status,
+        maxApiKeys: dto.maxApiKeys,
+        expiresAt,
+        notes: dto.notes ?? null,
+        assignedByUserId: actor.userId,
+        ...(dto.status === 'Active' ? { activatedAt: now } : { deactivatedAt: now }),
+      },
+      include: {
+        customer: {
+          select: {
+            id: true,
+            companyName: true,
+            workspaceCode: true,
+            status: true,
+          },
+        },
+      },
+    });
+  }
+
+  async updateIntegrationLicenseStatus(
+    customerId: string,
+    status: 'Active' | 'Inactive' | 'Revoked',
+    actor: IntegrationActorContext
+  ) {
+    this.requireSuperAdmin(actor);
+    const prisma = this.getPrisma();
+    const existing = await prisma.integrationLicense.findUnique({
+      where: { customerId },
+      select: { id: true },
+    });
+    if (!existing) {
+      throw new NotFoundError('Integration license not found for this workspace');
+    }
+
+    const now = new Date();
+    return prisma.integrationLicense.update({
+      where: { customerId },
+      data: {
+        status,
+        ...(status === 'Active'
+          ? { activatedAt: now, revokedAt: null }
+          : status === 'Inactive'
+            ? { deactivatedAt: now }
+            : { revokedAt: now }),
+      },
+      include: {
+        customer: {
+          select: {
+            id: true,
+            companyName: true,
+            workspaceCode: true,
+            status: true,
+          },
+        },
+      },
+    });
   }
 
   // --- Lead Sources ---

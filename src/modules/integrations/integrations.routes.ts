@@ -11,10 +11,12 @@ import { enforceTenantScope } from '../../middleware/enforceTenantScope';
 import { requireDashboardTiers } from '../../middleware/requireRoles';
 import { createWorkspaceApiKeyDtoSchema, IngestService } from '../ingest/ingest.service';
 import {
+  assignIntegrationLicenseDtoSchema,
   connectMetaAdsDtoSchema,
   createExternalIntegrationDtoSchema,
   createInstagramRuleDtoSchema,
   IntegrationsService,
+  listExternalMembershipsQuerySchema,
   metaConnectPageDtoSchema,
   metaOAuthPagesDtoSchema,
   sendMetaConversionEventDtoSchema,
@@ -211,8 +213,47 @@ export function createExternalIntegrationsRouter(
     enforceTenantScope()
   );
 
+  router.get('/license', asyncHandler(async (req, res) => {
+    const actor = getActor(req);
+    if (!actor.tenantCustomerId) throw new UnauthorizedError('Workspace context required');
+    sendSuccess(res, await service.getIntegrationLicense(actor.tenantCustomerId, actor));
+  }));
+
+  router.get('/licenses', requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN), asyncHandler(async (req, res) => {
+    const customerId = typeof req.query.customerId === 'string' ? z.string().uuid().parse(req.query.customerId) : undefined;
+    const status = typeof req.query.status === 'string'
+      ? z.enum(['Active', 'Inactive', 'Revoked']).parse(req.query.status)
+      : undefined;
+    sendSuccess(res, await service.listIntegrationLicenses(getActor(req), { customerId, status }));
+  }));
+  router.get('/licenses/:customerId', requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN), asyncHandler(async (req, res) => {
+    const customerId = z.string().uuid().parse(req.params.customerId);
+    sendSuccess(res, await service.getIntegrationLicense(customerId, getActor(req)));
+  }));
+  router.post('/licenses', requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN), asyncHandler(async (req, res) => {
+    const dto = assignIntegrationLicenseDtoSchema.parse(req.body);
+    sendSuccess(res, await service.assignIntegrationLicense(dto, getActor(req)), 201);
+  }));
+  router.patch('/licenses/:customerId/activate', requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN), asyncHandler(async (req, res) => {
+    const customerId = z.string().uuid().parse(req.params.customerId);
+    sendSuccess(res, await service.updateIntegrationLicenseStatus(customerId, 'Active', getActor(req)));
+  }));
+  router.patch('/licenses/:customerId/deactivate', requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN), asyncHandler(async (req, res) => {
+    const customerId = z.string().uuid().parse(req.params.customerId);
+    sendSuccess(res, await service.updateIntegrationLicenseStatus(customerId, 'Inactive', getActor(req)));
+  }));
+  router.patch('/licenses/:customerId/revoke', requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN), asyncHandler(async (req, res) => {
+    const customerId = z.string().uuid().parse(req.params.customerId);
+    sendSuccess(res, await service.updateIntegrationLicenseStatus(customerId, 'Revoked', getActor(req)));
+  }));
+
   router.get('/logs', asyncHandler(async (req, res) => {
     sendSuccess(res, await service.listExternalSyncLogs(getActor(req)));
+  }));
+  router.get('/memberships', asyncHandler(async (req, res) => {
+    const query = listExternalMembershipsQuerySchema.parse(req.query);
+    const result = await service.listExternalMemberships(query, getActor(req));
+    sendSuccess(res, result.items, 200, result.meta);
   }));
   router.get('/api-keys', asyncHandler(async (req, res) => {
     const actor = getActor(req);
@@ -224,6 +265,12 @@ export function createExternalIntegrationsRouter(
     if (!actor.tenantCustomerId) throw new UnauthorizedError('Workspace context required');
     const dto = createWorkspaceApiKeyDtoSchema.parse(req.body);
     sendSuccess(res, await ingestService.createApiKey(actor.tenantCustomerId, dto), 201);
+  }));
+  router.post('/api-keys/:id/regenerate', asyncHandler(async (req, res) => {
+    const actor = getActor(req);
+    if (!actor.tenantCustomerId) throw new UnauthorizedError('Workspace context required');
+    const { id } = uuidParamsSchema.parse(req.params);
+    sendSuccess(res, await ingestService.regenerateApiKey(actor.tenantCustomerId, id), 201);
   }));
   router.delete('/api-keys/:id', asyncHandler(async (req, res) => {
     const actor = getActor(req);

@@ -99,6 +99,22 @@ function createMockPrisma() {
 
   const prisma = {
     $transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(prisma),
+    customer: {
+      findFirst: async ({ where }: { where: { id: string; deletedAt?: null } }) => ({
+        id: where.id,
+        status: 'Active',
+        deletedAt: null,
+      }),
+    },
+    integrationLicense: {
+      findUnique: async ({ where }: { where: { customerId: string } }) => ({
+        id: `lic-${where.customerId}`,
+        customerId: where.customerId,
+        status: 'Active',
+        expiresAt: null,
+        maxApiKeys: 5,
+      }),
+    },
     workspaceApiKey: {
       findUnique: async ({ where }: { where: { keyHash: string } }) =>
         apiKeys.find((k) => k.keyHash === where.keyHash) ?? null,

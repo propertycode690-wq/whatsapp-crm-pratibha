@@ -510,9 +510,22 @@ function createEngineMockPrisma() {
         return created;
       },
     },
+    integrationLicense: {
+      findUnique: async ({ where }: { where: { customerId: string } }) => ({
+        id: `lic-${where.customerId}`,
+        customerId: where.customerId,
+        status: 'Active',
+        expiresAt: null,
+        maxApiKeys: 5,
+      }),
+    },
     workspaceApiKey: {
       findMany: async ({ where }: { where: { customerId: string } }) =>
         workspaceApiKeys.filter((k) => k.customerId === where.customerId),
+      count: async ({ where }: { where: { customerId: string; revokedAt?: null } }) =>
+        workspaceApiKeys.filter(
+          (k) => k.customerId === where.customerId && (where.revokedAt === null ? !k.revokedAt : true)
+        ).length,
       findFirst: async ({ where }: { where: { id: string; customerId: string } }) =>
         workspaceApiKeys.find((k) => k.id === where.id && k.customerId === where.customerId) ?? null,
       findUnique: async ({ where }: { where: { keyHash: string } }) =>

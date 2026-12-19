@@ -125,11 +125,48 @@ export class IngestService {
     private readonly automationsService: AutomationsService = new AutomationsService(getPrisma)
   ) {}
 
+  private async ensureActiveWorkspaceAndLicense(customerId: string) {
+    const prisma = this.getPrisma();
+    const customer = await prisma.customer.findFirst({
+      where: { id: customerId, deletedAt: null },
+      select: { id: true, status: true },
+    });
+    if (!customer || customer.status !== 'Active') {
+      throw new ForbiddenError('Workspace is inactive or suspended');
+    }
+
+    const license = await prisma.integrationLicense.findUnique({
+      where: { customerId },
+      select: { id: true, status: true, expiresAt: true, maxApiKeys: true },
+    });
+    if (
+      !license ||
+      license.status !== 'Active' ||
+      (license.expiresAt && license.expiresAt <= new Date())
+    ) {
+      throw new ForbiddenError(
+        'An active external integration license is required to manage or use API keys'
+      );
+    }
+
+    return { customer, license };
+  }
+
   async createApiKey(
     customerId: string,
     dto: z.infer<typeof createWorkspaceApiKeyDtoSchema>
   ) {
     const prisma = this.getPrisma();
+    const { license } = await this.ensureActiveWorkspaceAndLicense(customerId);
+    const activeCount = await prisma.workspaceApiKey.count({
+      where: { customerId, revokedAt: null },
+    });
+    if (activeCount >= license.maxApiKeys) {
+      throw new BadRequestError(
+        `Maximum active API key limit (${license.maxApiKeys}) reached for this workspace`
+      );
+    }
+
     const rawSecret = `wcrm_live_${crypto.randomBytes(24).toString('hex')}`;
     const keyPrefix = rawSecret.slice(0, 18);
     const keyHash = hashApiKey(rawSecret);
@@ -154,10 +191,13 @@ export class IngestService {
       },
     });
 
+    const baseUrl = `${this.env.APP_PUBLIC_URL.replace(/\/+$/, '')}${this.env.API_PREFIX}`;
     return {
       ...record,
+      status: 'active' as const,
       apiKey: rawSecret,
-      ingestUrl: `${this.env.APP_PUBLIC_URL.replace(/\/+$/, '')}${this.env.API_PREFIX}/ingest/events`,
+      ingestUrl: `${baseUrl}/ingest/events`,
+      externalContactsUrl: `${baseUrl}/external/contacts`,
     };
   }
 
@@ -178,9 +218,14 @@ export class IngestService {
       orderBy: { createdAt: 'desc' },
     });
 
+    const baseUrl = `${this.env.APP_PUBLIC_URL.replace(/\/+$/, '')}${this.env.API_PREFIX}`;
     return {
-      keys,
-      ingestUrl: `${this.env.APP_PUBLIC_URL.replace(/\/+$/, '')}${this.env.API_PREFIX}/ingest/events`,
+      keys: keys.map((k) => ({
+        ...k,
+        status: k.revokedAt ? ('revoked' as const) : ('active' as const),
+      })),
+      ingestUrl: `${baseUrl}/ingest/events`,
+      externalContactsUrl: `${baseUrl}/external/contacts`,
     };
   }
 
@@ -188,13 +233,13 @@ export class IngestService {
     const prisma = this.getPrisma();
     const existing = await prisma.workspaceApiKey.findFirst({
       where: { id: keyId, customerId },
-      select: { id: true },
+      select: { id: true, revokedAt: true },
     });
     if (!existing) throw new NotFoundError('API key not found');
 
-    return prisma.workspaceApiKey.update({
+    const updated = await prisma.workspaceApiKey.update({
       where: { id: existing.id },
-      data: { revokedAt: new Date() },
+      data: { revokedAt: existing.revokedAt ?? new Date() },
       select: {
         id: true,
         name: true,
@@ -202,6 +247,62 @@ export class IngestService {
         revokedAt: true,
       },
     });
+    return {
+      ...updated,
+      status: 'revoked' as const,
+    };
+  }
+
+  async regenerateApiKey(customerId: string, keyId: string) {
+    const prisma = this.getPrisma();
+    const existing = await prisma.workspaceApiKey.findFirst({
+      where: { id: keyId, customerId },
+      select: { id: true, name: true, integrationId: true, revokedAt: true },
+    });
+    if (!existing) throw new NotFoundError('API key not found');
+
+    await this.ensureActiveWorkspaceAndLicense(customerId);
+
+    const rawSecret = `wcrm_live_${crypto.randomBytes(24).toString('hex')}`;
+    const keyPrefix = rawSecret.slice(0, 18);
+    const keyHash = hashApiKey(rawSecret);
+
+    const record = await prisma.$transaction(async (tx) => {
+      if (!existing.revokedAt) {
+        await tx.workspaceApiKey.update({
+          where: { id: existing.id },
+          data: { revokedAt: new Date() },
+        });
+      }
+      return tx.workspaceApiKey.create({
+        data: {
+          customerId,
+          integrationId: existing.integrationId,
+          name: existing.name,
+          keyPrefix,
+          keyHash,
+        },
+        select: {
+          id: true,
+          customerId: true,
+          integrationId: true,
+          name: true,
+          keyPrefix: true,
+          lastUsedAt: true,
+          revokedAt: true,
+          createdAt: true,
+        },
+      });
+    });
+
+    const baseUrl = `${this.env.APP_PUBLIC_URL.replace(/\/+$/, '')}${this.env.API_PREFIX}`;
+    return {
+      ...record,
+      status: 'active' as const,
+      apiKey: rawSecret,
+      ingestUrl: `${baseUrl}/ingest/events`,
+      externalContactsUrl: `${baseUrl}/external/contacts`,
+    };
   }
 
   async authenticateApiKey(rawKey: string | undefined) {

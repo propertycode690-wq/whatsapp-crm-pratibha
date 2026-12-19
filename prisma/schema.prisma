@@ -289,6 +289,7 @@ model Customer {
   scheduledAutomationJobs ScheduledAutomationJob[]
   workspaceApiKeys        WorkspaceApiKey[]
   inboundEventReceipts    InboundEventReceipt[]
+  integrationLicense      IntegrationLicense?
 
   @@index([status, deletedAt])
 }
@@ -1270,6 +1271,32 @@ model WorkspaceApiKey {
   integration ExternalIntegration? @relation(fields: [integrationId], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
   @@index([customerId, revokedAt])
+}
+
+enum IntegrationLicenseStatus {
+  Active
+  Inactive
+  Revoked
+}
+
+model IntegrationLicense {
+  id               String                   @id @default(uuid()) @db.Uuid
+  customerId       String                   @unique @db.Uuid
+  softwareName     String                   @default("External Software") @db.VarChar(128)
+  status           IntegrationLicenseStatus @default(Active)
+  maxApiKeys       Int                      @default(5)
+  expiresAt        DateTime?
+  assignedByUserId String?                  @db.Uuid
+  notes            String?                  @db.VarChar(255)
+  activatedAt      DateTime?
+  deactivatedAt    DateTime?
+  revokedAt        DateTime?
+  createdAt        DateTime                 @default(now())
+  updatedAt        DateTime                 @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@index([status])
 }
 
 model InboundEventReceipt {

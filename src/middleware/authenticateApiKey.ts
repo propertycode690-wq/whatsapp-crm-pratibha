@@ -1,6 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { PrismaClient } from '@prisma/client';
-import { UnauthorizedError } from '../common/errors/AppError';
+import { ForbiddenError, UnauthorizedError } from '../common/errors/AppError';
 import { getPrismaClient } from '../config/database';
 import { hashApiKey } from '../modules/ingest/ingest.service';
 
@@ -53,6 +53,31 @@ export function createAuthenticateApiKey(getPrisma: () => PrismaClient = getPris
 
       if (!keyRecord || keyRecord.revokedAt) {
         next(new UnauthorizedError('Invalid or revoked API key'));
+        return;
+      }
+
+      const [customer, license] = await Promise.all([
+        prisma.customer.findFirst({
+          where: { id: keyRecord.customerId, deletedAt: null },
+          select: { id: true, status: true },
+        }),
+        prisma.integrationLicense.findUnique({
+          where: { customerId: keyRecord.customerId },
+          select: { id: true, status: true, expiresAt: true },
+        }),
+      ]);
+
+      if (!customer || customer.status !== 'Active') {
+        next(new ForbiddenError('Workspace is inactive or suspended'));
+        return;
+      }
+
+      if (
+        !license ||
+        license.status !== 'Active' ||
+        (license.expiresAt && license.expiresAt <= new Date())
+      ) {
+        next(new ForbiddenError('External integration license is inactive, expired, or revoked'));
         return;
       }
 
