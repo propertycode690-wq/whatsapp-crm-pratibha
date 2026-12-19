@@ -1,0 +1,521 @@
+import type { PrismaClient } from '@prisma/client';
+import {
+  TelegramBotClient,
+  TelegramBotError,
+} from '../../common/services/telegramBotClient';
+import { decryptSecret } from '../../common/utils/crypto';
+import { getPrismaClient } from '../../config/database';
+import { getEnv, type AppEnv } from '../../config/env';
+import { getRedisClient } from '../../config/redis';
+
+export interface TelegramRateLimitRedis {
+  status?: string;
+  connect?: () => Promise<unknown>;
+  incr: (key: string) => Promise<number>;
+  pexpire: (key: string, ms: number) => Promise<number>;
+  pttl: (key: string) => Promise<number>;
+  set: (
+    key: string,
+    value: string,
+    pxFlag: 'PX',
+    ms: number,
+    nxFlag?: 'NX'
+  ) => Promise<'OK' | null | unknown>;
+}
+
+export class TelegramRateLimiterError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TelegramRateLimiterError';
+  }
+}
+
+export interface TelegramDispatchOptions {
+  claimLeaseMs?: number;
+  maxAttempts?: number;
+  baseRetryDelayMs?: number;
+  globalRatePerSec?: number;
+  perChatIntervalMs?: number;
+  redisClient?: TelegramRateLimitRedis | null;
+}
+
+function normalizeTelegramChatId(raw: string): string {
+  return raw.replace(/^tg:/i, '').trim();
+}
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export class TelegramDispatchService {
+  private readonly claimLeaseMs: number;
+  private readonly maxAttempts: number;
+  private readonly baseRetryDelayMs: number;
+  private readonly globalRatePerSec: number;
+  private readonly perChatIntervalMs: number;
+  private readonly injectedRedis?: TelegramRateLimitRedis | null;
+
+  constructor(
+    private readonly getPrisma: () => PrismaClient = getPrismaClient,
+    private readonly env: AppEnv = getEnv(),
+    private readonly telegramClient: TelegramBotClient = new TelegramBotClient(),
+    options: TelegramDispatchOptions = {}
+  ) {
+    this.claimLeaseMs = Math.max(1000, options.claimLeaseMs ?? 5 * 60 * 1000);
+    this.maxAttempts = Math.max(1, options.maxAttempts ?? 3);
+    this.baseRetryDelayMs = Math.max(
+      1,
+      options.baseRetryDelayMs ?? (env.NODE_ENV === 'test' ? 5 : 1000)
+    );
+    this.globalRatePerSec = Math.min(30, Math.max(1, options.globalRatePerSec ?? 25));
+    this.perChatIntervalMs = Math.max(
+      0,
+      options.perChatIntervalMs ?? (env.NODE_ENV === 'test' ? 5 : 1000)
+    );
+    this.injectedRedis = options.redisClient;
+  }
+
+  private async resolveRedisClient(): Promise<TelegramRateLimitRedis> {
+    const client =
+      this.injectedRedis !== undefined
+        ? this.injectedRedis
+        : (getRedisClient(this.env) as TelegramRateLimitRedis | null);
+
+    if (!client) {
+      throw new TelegramRateLimiterError(
+        'Distributed Telegram rate limiter requires Redis (REDIS_URL not configured)'
+      );
+    }
+
+    if (client.status === 'wait' && typeof client.connect === 'function') {
+      try {
+        await client.connect();
+      } catch (err) {
+        throw new TelegramRateLimiterError(
+          `Distributed Telegram rate limiter Redis connection failed: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+      }
+    }
+
+    return client;
+  }
+
+  private async acquireDistributedRateLimitSlot(
+    redis: TelegramRateLimitRedis,
+    channelAccountId: string,
+    chatId: string
+  ): Promise<void> {
+    const cooldownKey = `tg:rl:cooldown:${channelAccountId}`;
+    const chatKey = `tg:rl:chat:${channelAccountId}:${chatId}`;
+    const globalKey = `tg:rl:global:${channelAccountId}`;
+    const maxSlotAttempts = 30;
+
+    try {
+      // 1. Respect shared 429 retry_after cooldown across all workers
+      for (let i = 0; i < maxSlotAttempts; i += 1) {
+        const cooldownTtl = await redis.pttl(cooldownKey);
+        if (cooldownTtl <= 0) break;
+        await sleep(Math.min(cooldownTtl, this.env.NODE_ENV === 'test' ? 50 : 5000));
+      }
+
+      // 2. Distributed per-chat rate limit (~1000 ms between sends to same chat)
+      if (this.perChatIntervalMs > 0) {
+        let chatAcquired = false;
+        for (let i = 0; i < maxSlotAttempts; i += 1) {
+          const res = await redis.set(chatKey, '1', 'PX', this.perChatIntervalMs, 'NX');
+          if (res === 'OK') {
+            chatAcquired = true;
+            break;
+          }
+          const ttl = await redis.pttl(chatKey);
+          const waitMs = ttl > 0 ? ttl : this.perChatIntervalMs;
+          await sleep(Math.max(1, Math.min(waitMs, 5000)));
+        }
+        if (!chatAcquired) {
+          throw new TelegramRateLimiterError(
+            `Per-chat rate limit wait exceeded for chat ${chatId}`
+          );
+        }
+      }
+
+      // 3. Distributed global bot rate limit (default 25 msg/sec, max 30 msg/sec)
+      let globalAcquired = false;
+      for (let i = 0; i < maxSlotAttempts; i += 1) {
+        const count = await redis.incr(globalKey);
+        if (count === 1) {
+          await redis.pexpire(globalKey, 1000);
+        }
+        if (count <= this.globalRatePerSec) {
+          globalAcquired = true;
+          break;
+        }
+        let ttl = await redis.pttl(globalKey);
+        if (ttl < 0) {
+          await redis.pexpire(globalKey, 1000);
+          ttl = 1000;
+        }
+        await sleep(Math.max(1, Math.min(ttl, 2000)));
+      }
+      if (!globalAcquired) {
+        throw new TelegramRateLimiterError(
+          `Global Telegram rate limit wait exceeded for channel ${channelAccountId}`
+        );
+      }
+    } catch (err) {
+      if (err instanceof TelegramRateLimiterError) throw err;
+      throw new TelegramRateLimiterError(
+        `Distributed Telegram rate limiter Redis error: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
+  }
+
+  private async recalculateStats(prisma: PrismaClient, campaignId: string): Promise<void> {
+    const [totalSent, totalFailed, remainingPending] = await Promise.all([
+      prisma.campaignRecipient.count({
+        where: { campaignId, status: 'Sent' },
+      }),
+      prisma.campaignRecipient.count({
+        where: { campaignId, status: 'Failed' },
+      }),
+      prisma.campaignRecipient.count({
+        where: { campaignId, status: 'Pending' },
+      }),
+    ]);
+
+    const currentCampaign = await prisma.campaign.findUnique({
+      where: { id: campaignId },
+      select: { status: true },
+    });
+
+    const isCompleted = currentCampaign?.status === 'Running' && remainingPending === 0;
+    await prisma.campaign.update({
+      where: { id: campaignId },
+      data: {
+        ...(isCompleted ? { status: 'Completed', completedAt: new Date() } : {}),
+        stats: {
+          sent: totalSent,
+          delivered: 0,
+          read: 0,
+          failed: totalFailed,
+        },
+      },
+    });
+  }
+
+  private async markSubscriberBlocked(
+    prisma: PrismaClient,
+    customerId: string,
+    chatId: string,
+    reason: string
+  ): Promise<void> {
+    const tgPhone = `tg:${chatId}`.slice(0, 32);
+    const convModel = (prisma as unknown as {
+      conversation?: {
+        updateMany?: (args: unknown) => Promise<unknown>;
+      };
+    }).conversation;
+    if (typeof convModel?.updateMany === 'function') {
+      await convModel
+        .updateMany({
+          where: {
+            customerId,
+            channel: 'Telegram',
+            externalContactId: chatId,
+          },
+          data: {
+            optedOut: true,
+            lastMessagePreview: reason.slice(0, 255),
+          },
+        })
+        .catch(() => {});
+    }
+
+    const contactModel = (prisma as unknown as {
+      contact?: {
+        updateMany?: (args: unknown) => Promise<unknown>;
+      };
+    }).contact;
+    if (typeof contactModel?.updateMany === 'function') {
+      await contactModel
+        .updateMany({
+          where: {
+            customerId,
+            channel: 'Telegram',
+            phone: { in: [tgPhone, chatId] },
+            deletedAt: null,
+          },
+          data: { consentStatus: 'Opted_Out' },
+        })
+        .catch(() => {});
+    }
+  }
+
+  private isRetryableTelegramError(err: unknown): boolean {
+    if (err instanceof TelegramBotError) {
+      if (err.statusCode === 429 || err.telegramErrorCode === 429) return true;
+      if (err.statusCode >= 500) return true;
+      return false;
+    }
+    return true;
+  }
+
+  async processTelegramCampaign(campaignId: string): Promise<void> {
+    const prisma = this.getPrisma();
+    const campaign = await prisma.campaign.findFirst({
+      where: { id: campaignId, deletedAt: null },
+    });
+
+    if (!campaign || campaign.channel !== 'Telegram') return;
+
+    if (campaign.status === 'Scheduled') {
+      const now = new Date();
+      if (!campaign.scheduledFor || new Date(campaign.scheduledFor) > now) {
+        return;
+      }
+      if (typeof prisma.campaign.updateMany === 'function') {
+        const transitioned = await prisma.campaign.updateMany({
+          where: {
+            id: campaign.id,
+            status: 'Scheduled',
+            scheduledFor: { lte: now },
+          },
+          data: { status: 'Running' },
+        });
+        if (transitioned.count === 0) return;
+      } else {
+        await prisma.campaign.update({
+          where: { id: campaign.id },
+          data: { status: 'Running' },
+        });
+      }
+      campaign.status = 'Running';
+    }
+
+    if (campaign.status !== 'Running') return;
+
+    const messageText = campaign.description?.trim() ?? '';
+    if (!messageText || messageText.length > 4096) {
+      await prisma.campaignRecipient.updateMany({
+        where: { campaignId: campaign.id, status: 'Pending' },
+        data: {
+          status: 'Failed',
+          errorReason: !messageText
+            ? 'Telegram broadcast message text is empty'
+            : 'Telegram broadcast message exceeds 4096 characters',
+        },
+      });
+      await this.recalculateStats(prisma, campaign.id);
+      return;
+    }
+
+    const channelAccount = await prisma.channelAccount.findFirst({
+      where: {
+        customerId: campaign.customerId,
+        channelType: 'Telegram',
+        status: 'connected',
+      },
+      select: { id: true, botTokenEncrypted: true },
+    });
+
+    let botToken: string | null = null;
+    if (channelAccount?.botTokenEncrypted) {
+      try {
+        botToken = decryptSecret(channelAccount.botTokenEncrypted, this.env);
+      } catch {
+        botToken = null;
+      }
+    }
+
+    if (!channelAccount || !botToken) {
+      await prisma.campaign.update({
+        where: { id: campaign.id },
+        data: { status: 'Paused' },
+      });
+      return;
+    }
+
+    // Load opted-out / blocked Telegram chatIds for tenant
+    const optedOutChatIds = new Set<string>();
+    const convModel = (prisma as unknown as {
+      conversation?: {
+        findMany?: (args: unknown) => Promise<Array<{ externalContactId: string; optedOut: boolean }>>;
+      };
+    }).conversation;
+    if (typeof convModel?.findMany === 'function') {
+      const convs = await convModel
+        .findMany({
+          where: { customerId: campaign.customerId, channel: 'Telegram', optedOut: true },
+          select: { externalContactId: true, optedOut: true },
+        })
+        .catch(() => []);
+      for (const c of convs) {
+        const id = normalizeTelegramChatId(c.externalContactId);
+        if (id) optedOutChatIds.add(id);
+      }
+    }
+
+    const contactModel = (prisma as unknown as {
+      contact?: {
+        findMany?: (args: unknown) => Promise<Array<{ phone: string; consentStatus: string }>>;
+      };
+    }).contact;
+    if (typeof contactModel?.findMany === 'function') {
+      const cts = await contactModel
+        .findMany({
+          where: {
+            customerId: campaign.customerId,
+            channel: 'Telegram',
+            consentStatus: 'Opted_Out',
+            deletedAt: null,
+          },
+          select: { phone: true, consentStatus: true },
+        })
+        .catch(() => []);
+      for (const ct of cts) {
+        const id = normalizeTelegramChatId(ct.phone);
+        if (id) optedOutChatIds.add(id);
+      }
+    }
+
+    const redis = await this.resolveRedisClient();
+
+    const pendingRecipients = await prisma.campaignRecipient.findMany({
+      where: { campaignId: campaign.id, status: 'Pending' },
+      orderBy: { name: 'asc' },
+    });
+
+    for (const recipient of pendingRecipients) {
+      // Atomic row-level claim with timestamped lease
+      if (typeof prisma.campaignRecipient.updateMany === 'function') {
+        const existingReason = (recipient as { errorReason?: string | null }).errorReason ?? null;
+        const nowMs = Date.now();
+        if (existingReason && existingReason.startsWith('__CLAIMING__')) {
+          const parts = existingReason.split(':');
+          const claimedAtMs = parts.length > 1 ? Number(parts[1]) : Number.NaN;
+          if (Number.isFinite(claimedAtMs) && nowMs - claimedAtMs < this.claimLeaseMs) {
+            continue;
+          }
+        } else if (existingReason !== null) {
+          continue;
+        }
+
+        const claim = await prisma.campaignRecipient.updateMany({
+          where: { id: recipient.id, status: 'Pending', errorReason: existingReason },
+          data: { errorReason: `__CLAIMING__:${nowMs}` },
+        });
+        if (claim.count === 0) continue;
+      }
+
+      const latest = await prisma.campaign.findUnique({
+        where: { id: campaign.id },
+        select: { status: true },
+      });
+      if (!latest || latest.status !== 'Running') {
+        await prisma.campaignRecipient
+          .update({ where: { id: recipient.id }, data: { errorReason: null } })
+          .catch(() => {});
+        break;
+      }
+
+      const chatId = normalizeTelegramChatId(recipient.phone);
+      if (!chatId || optedOutChatIds.has(chatId)) {
+        await prisma.campaignRecipient.update({
+          where: { id: recipient.id },
+          data: {
+            status: 'Failed',
+            errorReason: 'Skipped: Subscriber has opted out or blocked the bot',
+          },
+        });
+        continue;
+      }
+
+      let sentResult: { messageId: number; chatId: string } | null = null;
+      let finalError: unknown = null;
+
+      for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
+        try {
+          await this.acquireDistributedRateLimitSlot(redis, channelAccount.id, chatId);
+        } catch (rlErr) {
+          // Release claim safely and fail dispatch without falling back to unrestricted local sends
+          await prisma.campaignRecipient
+            .update({ where: { id: recipient.id }, data: { errorReason: null } })
+            .catch(() => {});
+          throw rlErr;
+        }
+
+        try {
+          sentResult = await this.telegramClient.sendMessage(botToken, chatId, messageText);
+          break;
+        } catch (err) {
+          finalError = err;
+
+          if (
+            err instanceof TelegramBotError &&
+            (err.statusCode === 403 || err.telegramErrorCode === 403)
+          ) {
+            optedOutChatIds.add(chatId);
+            await this.markSubscriberBlocked(prisma, campaign.customerId, chatId, err.message);
+            break;
+          }
+
+          if (
+            err instanceof TelegramBotError &&
+            (err.statusCode === 429 || err.telegramErrorCode === 429) &&
+            err.retryAfterSec
+          ) {
+            const cooldownMs = Math.min(
+              err.retryAfterSec * 1000,
+              this.env.NODE_ENV === 'test' ? 50 : 30_000
+            );
+            await redis
+              .set(`tg:rl:cooldown:${channelAccount.id}`, '1', 'PX', cooldownMs)
+              .catch(() => {});
+          }
+
+          if (attempt < this.maxAttempts && this.isRetryableTelegramError(err)) {
+            const retryAfterMs =
+              err instanceof TelegramBotError && err.retryAfterSec
+                ? Math.min(
+                    err.retryAfterSec * 1000,
+                    this.env.NODE_ENV === 'test' ? 50 : 30_000
+                  )
+                : 0;
+            const backoffMs = Math.min(this.baseRetryDelayMs * 2 ** (attempt - 1), 30_000);
+            await sleep(Math.max(retryAfterMs, backoffMs));
+            continue;
+          }
+          break;
+        }
+      }
+
+      if (sentResult) {
+        await prisma.campaignRecipient.update({
+          where: { id: recipient.id },
+          data: {
+            status: 'Sent',
+            externalMessageId: String(sentResult.messageId),
+            sentAt: new Date(),
+            errorReason: null,
+          },
+        });
+      } else {
+        const reason =
+          finalError instanceof Error ? finalError.message : 'Telegram message send failed';
+        await prisma.campaignRecipient.update({
+          where: { id: recipient.id },
+          data: {
+            status: 'Failed',
+            errorReason: reason.slice(0, 255),
+          },
+        });
+      }
+    }
+
+    await this.recalculateStats(prisma, campaign.id);
+  }
+}

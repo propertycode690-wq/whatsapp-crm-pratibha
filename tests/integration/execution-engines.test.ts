@@ -352,6 +352,11 @@ function createEngineMockPrisma() {
         walletTransactions.push(created);
         return created;
       },
+      update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+        const row = walletTransactions.find((t) => t.id === where.id)!;
+        Object.assign(row, data);
+        return row;
+      },
     },
     aiAgentConfig: {
       findUnique: async ({ where }: { where: { customerId: string } }) =>
@@ -747,6 +752,18 @@ describe('Execution Engines Integration (WhatsApp, Wallet, OpenAI, Automations, 
   it('verifies Razorpay payment signature and blocks outbound WhatsApp when balance is insufficient', async () => {
     const orderId = 'order_test_999';
     const paymentId = 'pay_test_888';
+    store.walletTransactions.push({
+      id: 'tx-pending-999',
+      customerId: UUID_CUST_1,
+      type: 'Recharge',
+      amount: '25.0000',
+      balanceAfter: '10.0000',
+      status: 'Held',
+      paymentMethod: 'Razorpay',
+      gatewayReference: orderId,
+      note: 'Pending Razorpay order (currency: INR)',
+      createdAt: new Date(),
+    });
     const sig = crypto
       .createHmac('sha256', 'rzp_secret_123456')
       .update(`${orderId}|${paymentId}`)

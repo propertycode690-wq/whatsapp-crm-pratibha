@@ -184,6 +184,13 @@ enum InvoiceStatus {
   Paid
 }
 
+enum MembershipStatus {
+  ACTIVE
+  EXPIRED
+  CANCELLED
+  PENDING
+}
+
 enum PricingCategory {
   Marketing
   Utility
@@ -261,6 +268,7 @@ model Customer {
   festivalCampaigns     FestivalCampaign[]
   appointments          Appointment[]
   paymentInvoices       PaymentInvoice[]
+  memberships           ContactMembership[]
   paymentReminderRule   PaymentReminderRule?
   aiAgentConfig         AiAgentConfig?
   aiKnowledgeItems      AiKnowledgeItem[]
@@ -461,34 +469,41 @@ model LeadNote {
 
 model Contact {
   id              String        @id @default(uuid()) @db.Uuid
-  customerId      String        @db.Uuid
-  leadId          String?       @db.Uuid
-  assignedTo      String?       @db.Uuid
-  companyName     String?       @db.VarChar(191)
-  name            String        @db.VarChar(191)
-  phone           String        @db.VarChar(32)
-  email           String?       @db.VarChar(191)
-  channel         String        @default("WhatsApp") @db.VarChar(32)
-  source          String?       @db.VarChar(64)
-  label           String?       @db.VarChar(64)
-  consentStatus   ConsentStatus @default(Consent_Pending)
-  dateOfBirth     DateTime?
-  lastContactedAt DateTime?
-  customerSince   DateTime?
-  createdAt       DateTime      @default(now())
-  updatedAt       DateTime      @updatedAt
-  deletedAt       DateTime?
+  customerId        String        @db.Uuid
+  leadId            String?       @db.Uuid
+  assignedTo        String?       @db.Uuid
+  externalId        String?       @db.VarChar(128)
+  companyName       String?       @db.VarChar(191)
+  name              String        @db.VarChar(191)
+  phone             String        @db.VarChar(32)
+  email             String?       @db.VarChar(191)
+  channel           String        @default("WhatsApp") @db.VarChar(32)
+  source            String?       @db.VarChar(64)
+  label             String?       @db.VarChar(64)
+  description       String?       @db.Text
+  preferredLanguage String?       @db.VarChar(16)
+  timezone          String?       @db.VarChar(64)
+  address           String?       @db.VarChar(512)
+  consentStatus     ConsentStatus @default(Consent_Pending)
+  dateOfBirth       DateTime?
+  lastContactedAt   DateTime?
+  customerSince     DateTime?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+  deletedAt         DateTime?
 
-  customer        Customer         @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
-  lead            Lead?            @relation(fields: [leadId], references: [id], onDelete: SetNull, onUpdate: Cascade)
-  assignedUser    User?            @relation("ContactAssignedUser", fields: [assignedTo], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  customer        Customer                 @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  lead            Lead?                    @relation(fields: [leadId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  assignedUser    User?                    @relation("ContactAssignedUser", fields: [assignedTo], references: [id], onDelete: SetNull, onUpdate: Cascade)
   orders          ContactOrder[]
   appointments    Appointment[]
   paymentInvoices PaymentInvoice[]
+  memberships     ContactMembership[]
   scheduledJobs   ScheduledAutomationJob[]
 
   @@index([customerId, phone])
   @@index([customerId, email])
+  @@index([customerId, externalId])
   @@index([customerId, deletedAt])
 }
 
@@ -797,10 +812,12 @@ model Appointment {
   customerId            String            @db.Uuid
   contactId             String?           @db.Uuid
   externalAppointmentId String?           @db.VarChar(128)
+  bookingId             String?           @db.VarChar(128)
   customerName          String            @db.VarChar(191)
   phone                 String            @db.VarChar(32)
   appointmentType       String            @db.VarChar(128)
   counselorName         String?           @db.VarChar(191)
+  location              String?           @db.VarChar(191)
   scheduledDate         String            @db.VarChar(32)
   scheduledTime         String            @db.VarChar(32)
   timezone              String?           @db.VarChar(64)
@@ -817,13 +834,14 @@ model Appointment {
   scheduledJobs ScheduledAutomationJob[]
 
   @@index([customerId, status, scheduledDate])
-  @@index([customerId, externalAppointmentId])
+  @@unique([customerId, externalAppointmentId])
 }
 
 model PaymentInvoice {
   id                String        @id @default(uuid()) @db.Uuid
   customerId        String        @db.Uuid
   contactId         String?       @db.Uuid
+  externalId        String?       @db.VarChar(128)
   invoiceNumber     String        @db.VarChar(64)
   clientName        String        @db.VarChar(191)
   phone             String        @db.VarChar(32)
@@ -833,6 +851,7 @@ model PaymentInvoice {
   outstandingAmount Decimal       @db.Decimal(12, 4)
   currency          String        @default("USD") @db.VarChar(16)
   dueDate           DateTime
+  paymentLink       String?       @db.VarChar(512)
   status            InvoiceStatus @default(Pending)
   sourceId          String?       @db.VarChar(64)
   reminderStatus    String?       @db.VarChar(64)
@@ -848,6 +867,27 @@ model PaymentInvoice {
 
   @@unique([customerId, invoiceNumber])
   @@index([customerId, status, dueDate])
+  @@index([customerId, externalId])
+}
+
+model ContactMembership {
+  id         String           @id @default(uuid()) @db.Uuid
+  customerId String           @db.Uuid
+  contactId  String           @db.Uuid
+  externalId String           @db.VarChar(128)
+  planName   String           @db.VarChar(191)
+  startDate  DateTime?
+  expiryDate DateTime?
+  status     MembershipStatus @default(ACTIVE)
+  createdAt  DateTime         @default(now())
+  updatedAt  DateTime         @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  contact  Contact  @relation(fields: [contactId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([customerId, externalId])
+  @@index([customerId, status, expiryDate])
+  @@index([customerId, contactId])
 }
 
 model PaymentReminderRule {

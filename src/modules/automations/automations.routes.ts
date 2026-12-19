@@ -33,6 +33,7 @@ export function createAutomationsRouter(options: CreateAutomationsRouterOptions 
   router.patch('/:id', asyncHandler(controller.update));
   router.delete('/:id', asyncHandler(controller.remove));
   router.post('/:id/test', asyncHandler(controller.testRun));
+  router.post('/:id/execute', asyncHandler(controller.execute));
 
   return router;
 }

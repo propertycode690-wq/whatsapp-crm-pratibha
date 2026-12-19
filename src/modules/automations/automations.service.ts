@@ -1,15 +1,23 @@
+import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import type { PricingCategory, Prisma, PrismaClient } from '@prisma/client';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import { enqueueAutomationJob, type AutomationRunJobData } from '../../queues';
+import { normalizePhoneE164 } from '../ingest/ingest.service';
 import type { WhatsAppDispatchService } from '../whatsapp/whatsappDispatch.service';
-import type {
-  CreateAutomationDto,
-  ListAutomationsQuery,
-  TestAutomationDto,
-  UpdateAutomationDto,
+import {
+  workflowGraphSchema,
+  type CreateAutomationDto,
+  type ExecuteWorkflowDto,
+  type ListAutomationsQuery,
+  type TestAutomationDto,
+  type UpdateAutomationDto,
+  type WorkflowGraph,
+  type WorkflowNode,
 } from './automations.dto';
 
 export interface AutomationActorContext {
@@ -376,6 +384,10 @@ export class AutomationsService {
     const prisma = this.getPrisma();
     const customerId = this.resolveCustomerId(dto.customerId, actor);
 
+    if (dto.conditions && typeof dto.conditions === 'object' && 'workflowGraph' in dto.conditions) {
+      workflowGraphSchema.parse((dto.conditions as { workflowGraph: unknown }).workflowGraph);
+    }
+
     return prisma.automation.create({
       data: {
         customerId,
@@ -419,6 +431,10 @@ export class AutomationsService {
     const prisma = this.getPrisma();
     await this.findScopedAutomation(id, actor);
 
+    if (dto.conditions && typeof dto.conditions === 'object' && 'workflowGraph' in dto.conditions) {
+      workflowGraphSchema.parse((dto.conditions as { workflowGraph: unknown }).workflowGraph);
+    }
+
     return prisma.automation.update({
       where: { id },
       data: {
@@ -456,9 +472,448 @@ export class AutomationsService {
     });
   }
 
+  private isPrivateIpAddress(ip: string): boolean {
+    const clean = ip.replace(/^\[|\]$/g, '').toLowerCase();
+    if (clean.startsWith('::ffff:')) {
+      return this.isPrivateIpAddress(clean.slice(7));
+    }
+    if (clean === '::1' || clean === '::' || clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) {
+      return true;
+    }
+    const parts = clean.split('.').map((p) => Number(p));
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+      return false;
+    }
+    const a = parts[0] ?? -1;
+    const b = parts[1] ?? -1;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+
+  private async assertSafeExternalUrl(rawUrl: string): Promise<boolean> {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.internal')) {
+        return false;
+      }
+      if (net.isIP(host)) {
+        return !this.isPrivateIpAddress(host);
+      }
+      const records = await dns.lookup(host, { all: true }).catch(() => null);
+      if (!records || records.length === 0) {
+        return false;
+      }
+      return records.every((rec) => !this.isPrivateIpAddress(rec.address));
+    } catch {
+      return false;
+    }
+  }
+
+  private interpolateTemplate(text: string, vars: Record<string, string>): string {
+    return text.replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (_m, key: string) => vars[key] ?? '');
+  }
+
+  private evaluateFilterNode(node: WorkflowNode, vars: Record<string, string>): boolean {
+    const cfg = node.config || {};
+    const field = String(cfg.field || 'phone');
+    const operator = String(cfg.operator || 'exists');
+    const expected = String(cfg.value || '');
+    const actual = vars[field] ?? '';
+
+    if (operator === 'equals') return actual.toLowerCase() === expected.toLowerCase();
+    if (operator === 'not_equals') return actual.toLowerCase() !== expected.toLowerCase();
+    if (operator === 'contains') return actual.toLowerCase().includes(expected.toLowerCase());
+    return actual.trim().length > 0;
+  }
+
+  private evaluateBranchNode(
+    node: WorkflowNode,
+    replyText: string,
+    buttonPayload: string
+  ): boolean {
+    const cfg = node.config || {};
+    const rawKeywords = Array.isArray(cfg.keywords)
+      ? cfg.keywords.map((k) => String(k).trim().toLowerCase()).filter(Boolean)
+      : String(cfg.keywords || '')
+          .split(',')
+          .map((k) => k.trim().toLowerCase())
+          .filter(Boolean);
+    const candidate = (buttonPayload || replyText || '').trim().toLowerCase();
+    if (!candidate || rawKeywords.length === 0) return false;
+    return rawKeywords.some((kw) => candidate === kw || candidate.includes(kw));
+  }
+
+  async executeWorkflowGraph(params: {
+    automation: {
+      id: string;
+      customerId: string;
+      name: string;
+      templateId: string | null;
+      conditions: unknown;
+    };
+    graph: WorkflowGraph;
+    recipientName: string;
+    recipientPhone: string;
+    replyText?: string;
+    buttonPayload?: string;
+    variables?: Record<string, string>;
+    startNodeId?: string;
+    isTest: boolean;
+  }) {
+    const prisma = this.getPrisma();
+    const normalizedPhone = normalizePhoneE164(params.recipientPhone) || params.recipientPhone;
+    const vars: Record<string, string> = {
+      name: params.recipientName,
+      phone: normalizedPhone,
+      replyText: params.replyText ?? '',
+      buttonPayload: params.buttonPayload ?? '',
+      ...(params.variables ?? {}),
+    };
+
+    const nodeMap = new Map(params.graph.nodes.map((n) => [n.id, n]));
+    let current: WorkflowNode | undefined = params.startNodeId
+      ? nodeMap.get(params.startNodeId)
+      : params.graph.nodes.find((n) => n.type === 'trigger');
+    const stepResults: Array<{
+      nodeId: string;
+      type: string;
+      label: string;
+      status: 'completed' | 'scheduled' | 'skipped' | 'failed';
+      detail: string;
+    }> = [];
+
+    let steps = 0;
+    let overallStatus: 'Success' | 'Failed' = 'Success';
+    let failureReason: string | null = null;
+
+    while (current && steps < 30) {
+      steps += 1;
+      let nextCondition: 'default' | 'true' | 'false' | 'matched' | 'fallback' = 'default';
+
+      if (current.type === 'trigger') {
+        stepResults.push({
+          nodeId: current.id,
+          type: current.type,
+          label: current.label,
+          status: 'completed',
+          detail: `Triggered for ${params.recipientName} (${normalizedPhone})`,
+        });
+      } else if (current.type === 'filter') {
+        const passed = this.evaluateFilterNode(current, vars);
+        nextCondition = passed ? 'true' : 'false';
+        stepResults.push({
+          nodeId: current.id,
+          type: current.type,
+          label: current.label,
+          status: 'completed',
+          detail: `Condition evaluated to ${passed}`,
+        });
+      } else if (current.type === 'branch') {
+        const matched = this.evaluateBranchNode(
+          current,
+          vars.replyText ?? '',
+          vars.buttonPayload ?? ''
+        );
+        nextCondition = matched ? 'matched' : 'fallback';
+        stepResults.push({
+          nodeId: current.id,
+          type: current.type,
+          label: current.label,
+          status: 'completed',
+          detail: matched ? 'Reply/button branch matched' : 'Routed to fallback branch',
+        });
+      } else if (current.type === 'delay') {
+        const delayMinutes = Number(current.config?.delayMinutes ?? 0);
+        const nextEdge =
+          params.graph.edges.find(
+            (e) => e.source === current!.id && e.condition === 'default'
+          ) ?? params.graph.edges.find((e) => e.source === current!.id);
+
+        if (!params.isTest && delayMinutes > 0 && nextEdge) {
+          await enqueueAutomationJob(
+            {
+              customerId: params.automation.customerId,
+              automationId: params.automation.id,
+              recipientPhone: normalizedPhone,
+              recipientName: params.recipientName,
+              workflowResumeNodeId: nextEdge.target,
+              replyText: params.replyText,
+              buttonPayload: params.buttonPayload,
+              variables: params.variables,
+              isTest: false,
+            },
+            { delayMs: Math.round(delayMinutes * 60_000) }
+          );
+          stepResults.push({
+            nodeId: current.id,
+            type: current.type,
+            label: current.label,
+            status: 'scheduled',
+            detail: `Delayed ${delayMinutes} min; queued async resumption at ${nextEdge.target}`,
+          });
+          break;
+        }
+
+        stepResults.push({
+          nodeId: current.id,
+          type: current.type,
+          label: current.label,
+          status: 'completed',
+          detail: `Delay step (${delayMinutes} min)`,
+        });
+      } else if (current.type === 'action') {
+        const messageText = this.interpolateTemplate(
+          String(current.config?.message || `Hello ${params.recipientName}`),
+          vars
+        );
+        if (params.isTest) {
+          stepResults.push({
+            nodeId: current.id,
+            type: current.type,
+            label: current.label,
+            status: 'completed',
+            detail: `Test WhatsApp action prepared: "${messageText.slice(0, 80)}"`,
+          });
+        } else {
+          const consent = await this.checkRecipientConsent(prisma, {
+            customerId: params.automation.customerId,
+            recipientPhone: normalizedPhone,
+          });
+          if (!consent.allowed) {
+            overallStatus = 'Failed';
+            failureReason = consent.reason || 'Consent check blocked action';
+            stepResults.push({
+              nodeId: current.id,
+              type: current.type,
+              label: current.label,
+              status: 'failed',
+              detail: failureReason,
+            });
+            break;
+          }
+          if (this.whatsappDispatch) {
+            const templateId =
+              typeof current.config?.templateId === 'string' && current.config.templateId
+                ? current.config.templateId
+                : params.automation.templateId;
+            const template = templateId
+              ? await prisma.whatsAppTemplate.findFirst({
+                  where: { id: templateId, customerId: params.automation.customerId, deletedAt: null },
+                })
+              : null;
+
+            const dispatchRes = await this.whatsappDispatch.sendDirectMessage({
+              customerId: params.automation.customerId,
+              phone: normalizedPhone,
+              contactName: params.recipientName,
+              type: template ? 'template' : 'text',
+              body: messageText,
+              templateName: template?.name,
+              templateLanguage: template?.language,
+              pricingCategory: template?.category ?? 'Utility',
+              note: `Workflow: ${params.automation.name}`,
+            });
+            if (!dispatchRes.ok) {
+              overallStatus = 'Failed';
+              failureReason = dispatchRes.errorReason || 'WhatsApp dispatch failed';
+              stepResults.push({
+                nodeId: current.id,
+                type: current.type,
+                label: current.label,
+                status: 'failed',
+                detail: failureReason,
+              });
+              break;
+            }
+          }
+          stepResults.push({
+            nodeId: current.id,
+            type: current.type,
+            label: current.label,
+            status: 'completed',
+            detail: `WhatsApp message dispatched to ${normalizedPhone}`,
+          });
+        }
+      } else if (current.type === 'http' || current.type === 'webhook') {
+        const rawUrl = String(current.config?.url || '').trim();
+        if (!(await this.assertSafeExternalUrl(rawUrl))) {
+          overallStatus = 'Failed';
+          failureReason = 'Invalid or restricted HTTP/Webhook URL';
+          stepResults.push({
+            nodeId: current.id,
+            type: current.type,
+            label: current.label,
+            status: 'failed',
+            detail: failureReason,
+          });
+          break;
+        }
+        const method =
+          current.type === 'webhook'
+            ? 'POST'
+            : String(current.config?.method || 'POST').toUpperCase();
+        const bodyRaw = this.interpolateTemplate(
+          String(
+            current.config?.bodyTemplate ||
+              JSON.stringify({
+                automationId: params.automation.id,
+                name: params.recipientName,
+                phone: normalizedPhone,
+              })
+          ),
+          vars
+        );
+
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+        };
+        if (current.type === 'webhook' && typeof current.config?.secret === 'string' && current.config.secret) {
+          headers['X-WCRM-Signature'] = crypto
+            .createHmac('sha256', current.config.secret)
+            .update(bodyRaw)
+            .digest('hex');
+        }
+
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 8000);
+          const resp = await fetch(rawUrl, {
+            method,
+            headers,
+            redirect: 'manual',
+            ...(method !== 'GET' && method !== 'HEAD' ? { body: bodyRaw } : {}),
+            signal: controller.signal,
+          });
+          clearTimeout(timer);
+          if (resp.status >= 300 && resp.status < 400) {
+            overallStatus = 'Failed';
+            failureReason = `Unsafe HTTP redirect (${resp.status}) blocked for ${rawUrl}`;
+            stepResults.push({
+              nodeId: current.id,
+              type: current.type,
+              label: current.label,
+              status: 'failed',
+              detail: failureReason,
+            });
+            break;
+          }
+          if (!resp.ok) {
+            overallStatus = 'Failed';
+            failureReason = `HTTP ${resp.status} from ${rawUrl}`;
+            stepResults.push({
+              nodeId: current.id,
+              type: current.type,
+              label: current.label,
+              status: 'failed',
+              detail: failureReason,
+            });
+            break;
+          }
+          stepResults.push({
+            nodeId: current.id,
+            type: current.type,
+            label: current.label,
+            status: 'completed',
+            detail: `${method} ${rawUrl} -> ${resp.status}`,
+          });
+        } catch (err) {
+          overallStatus = 'Failed';
+          failureReason = err instanceof Error ? err.message : 'HTTP request failed';
+          stepResults.push({
+            nodeId: current.id,
+            type: current.type,
+            label: current.label,
+            status: 'failed',
+            detail: failureReason,
+          });
+          break;
+        }
+      }
+
+      const nextEdge =
+        params.graph.edges.find(
+          (e) => e.source === current!.id && e.condition === nextCondition
+        ) ??
+        params.graph.edges.find(
+          (e) => e.source === current!.id && e.condition === 'default'
+        );
+      current = nextEdge ? nodeMap.get(nextEdge.target) : undefined;
+    }
+
+    const execRecord = await prisma.automationExecution.create({
+      data: {
+        customerId: params.automation.customerId,
+        automationId: params.automation.id,
+        recipientName: params.recipientName,
+        recipientPhone: normalizedPhone,
+        status: overallStatus,
+        reason: failureReason ?? `Workflow executed (${stepResults.length} step(s))`,
+        isTest: params.isTest,
+      },
+    });
+
+    return {
+      ...execRecord,
+      stepResults,
+    };
+  }
+
+  async executeWorkflow(id: string, dto: ExecuteWorkflowDto, actor: AutomationActorContext) {
+    const automation = await this.findScopedAutomation(id, actor);
+    const rawGraph =
+      automation.conditions &&
+      typeof automation.conditions === 'object' &&
+      'workflowGraph' in automation.conditions
+        ? (automation.conditions as { workflowGraph: unknown }).workflowGraph
+        : null;
+
+    if (!rawGraph) {
+      throw new BadRequestError('This automation does not contain a visual workflowGraph');
+    }
+
+    const graph = workflowGraphSchema.parse(rawGraph);
+    return this.executeWorkflowGraph({
+      automation,
+      graph,
+      recipientName: dto.recipientName,
+      recipientPhone: dto.recipientPhone,
+      replyText: dto.replyText,
+      buttonPayload: dto.buttonPayload,
+      variables: dto.variables,
+      isTest: dto.isTest,
+    });
+  }
+
   async testRun(id: string, dto: TestAutomationDto, actor: AutomationActorContext) {
     const prisma = this.getPrisma();
     const automation = await this.findScopedAutomation(id, actor);
+
+    const rawGraph =
+      automation.conditions &&
+      typeof automation.conditions === 'object' &&
+      'workflowGraph' in automation.conditions
+        ? (automation.conditions as { workflowGraph: unknown }).workflowGraph
+        : null;
+
+    if (rawGraph) {
+      const graph = workflowGraphSchema.parse(rawGraph);
+      return this.executeWorkflowGraph({
+        automation,
+        graph,
+        recipientName: dto.recipientName,
+        recipientPhone: dto.recipientPhone,
+        replyText: dto.replyText,
+        buttonPayload: dto.buttonPayload,
+        variables: dto.variables,
+        isTest: true,
+      });
+    }
 
     const execRecord = await prisma.automationExecution.create({
       data: {
@@ -1173,6 +1628,34 @@ export class AutomationsService {
 
   async runAutomationJob(data: AutomationRunJobData): Promise<void> {
     const prisma = this.getPrisma();
+    if (data.workflowResumeNodeId) {
+      const automation = await prisma.automation.findFirst({
+        where: { id: data.automationId, customerId: data.customerId, deletedAt: null },
+      });
+      if (
+        automation &&
+        automation.conditions &&
+        typeof automation.conditions === 'object' &&
+        'workflowGraph' in automation.conditions
+      ) {
+        const graph = workflowGraphSchema.parse(
+          (automation.conditions as { workflowGraph: unknown }).workflowGraph
+        );
+        await this.executeWorkflowGraph({
+          automation,
+          graph,
+          recipientName: data.recipientName,
+          recipientPhone: data.recipientPhone,
+          replyText: data.replyText,
+          buttonPayload: data.buttonPayload,
+          variables: data.variables,
+          startNodeId: data.workflowResumeNodeId,
+          isTest: Boolean(data.isTest),
+        });
+        return;
+      }
+    }
+
     const res = await this.executeAutomationForRecipient({
       automationId: data.automationId,
       customerId: data.customerId,

@@ -6,11 +6,18 @@ import {
   NotFoundError,
 } from '../../common/errors/AppError';
 import { MetaGraphClient } from '../../common/services/metaGraphClient';
+import {
+  TelegramBotClient,
+  TelegramBotError,
+} from '../../common/services/telegramBotClient';
 import { decryptSecret, encryptSecret } from '../../common/utils/crypto';
+import { deriveTelegramWebhookSecret } from '../../common/utils/telegramWebhook';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import type {
+  ConnectTelegramDto,
   ConnectWhatsAppDto,
+  DisconnectTelegramDto,
   DisconnectWhatsAppDto,
   EmbeddedSignupWhatsAppDto,
 } from './channels.dto';
@@ -54,7 +61,12 @@ export class ChannelsService {
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
     private readonly env: AppEnv = getEnv(),
-    private readonly metaClient: MetaGraphClient = new MetaGraphClient(env)
+    private readonly metaClient: MetaGraphClient = new MetaGraphClient(env),
+    private readonly onWhatsAppConnected?: (
+      customerId: string,
+      actor: ChannelActorContext
+    ) => Promise<unknown>,
+    private readonly telegramClient: TelegramBotClient = new TelegramBotClient()
   ) {}
 
   private getOAuthStateSecret(): string {
@@ -180,7 +192,7 @@ export class ChannelsService {
     const encryptedToken = encryptSecret(dto.accessToken, this.env);
     const now = new Date();
 
-    return prisma.$transaction(async (tx) => {
+    const savedChannel = await prisma.$transaction(async (tx) => {
       const activeOwner = await tx.channelAccount.findFirst({
         where: {
           phoneNumberId: dto.phoneNumberId,
@@ -265,6 +277,12 @@ export class ChannelsService {
 
       return channel;
     });
+
+    if (this.onWhatsAppConnected && this.env.NODE_ENV !== 'test') {
+      void this.onWhatsAppConnected(customerId, actor).catch(() => {});
+    }
+
+    return savedChannel;
   }
 
   async embeddedSignupWhatsApp(
@@ -394,7 +412,7 @@ export class ChannelsService {
     const encryptedToken = encryptSecret(accessToken, this.env);
     const now = new Date();
 
-    return prisma.$transaction(async (tx) => {
+    const savedChannel = await prisma.$transaction(async (tx) => {
       const activeOwner = await tx.channelAccount.findFirst({
         where: {
           phoneNumberId: resolvedPhoneNumberId,
@@ -409,10 +427,17 @@ export class ChannelsService {
         );
       }
 
-      const existing = await tx.channelAccount.findFirst({
+      const existingByPhone = await tx.channelAccount.findFirst({
         where: { customerId, channelType: 'WhatsApp', phoneNumberId: resolvedPhoneNumberId },
         select: { id: true },
       });
+      const existingPlaceholder = !existingByPhone
+        ? await tx.channelAccount.findFirst({
+            where: { customerId, channelType: 'WhatsApp', phoneOrUsername: 'pending' },
+            select: { id: true },
+          })
+        : null;
+      const existing = existingByPhone || existingPlaceholder;
 
       const payload = {
         businessName: matchedPhone?.verified_name || 'WhatsApp Business',
@@ -476,6 +501,12 @@ export class ChannelsService {
 
       return channel;
     });
+
+    if (this.onWhatsAppConnected && this.env.NODE_ENV !== 'test') {
+      void this.onWhatsAppConnected(customerId, actor).catch(() => {});
+    }
+
+    return savedChannel;
   }
 
   async disconnectWhatsApp(
@@ -510,7 +541,7 @@ export class ChannelsService {
       }
     }
 
-    return prisma.$transaction(async (tx) => {
+    const savedChannel = await prisma.$transaction(async (tx) => {
       const updated = await tx.channelAccount.update({
         where: { id: existing.id },
         data: {
@@ -536,5 +567,292 @@ export class ChannelsService {
 
       return updated;
     });
+
+    return savedChannel;
+  }
+
+  private deriveTelegramWebhookSecret(channelId: string): string | null {
+    return deriveTelegramWebhookSecret(channelId, this.env);
+  }
+
+  private resolveTelegramWebhookUrl(channelId: string): string | null {
+    const base = this.env.APP_PUBLIC_URL?.trim().replace(/\/+$/, '');
+    if (!base || !base.startsWith('https://')) {
+      return null;
+    }
+    return `${base}${this.env.API_PREFIX}/webhooks/telegram/${channelId}`;
+  }
+
+  async connectTelegram(
+    customerId: string,
+    dto: ConnectTelegramDto,
+    actor: ChannelActorContext
+  ) {
+    const prisma = this.getPrisma();
+
+    let profile;
+    try {
+      profile = await this.telegramClient.getMe(dto.botToken);
+    } catch (err) {
+      if (err instanceof TelegramBotError) {
+        if (err.statusCode === 401 || err.statusCode === 404 || err.telegramErrorCode === 401) {
+          throw new BadRequestError('Invalid Telegram bot token');
+        }
+        throw new BadRequestError(err.message);
+      }
+      throw new BadRequestError('Failed to validate Telegram bot token');
+    }
+
+    const encryptedToken = encryptSecret(dto.botToken, this.env);
+    const now = new Date();
+
+    const savedChannel = await prisma.$transaction(async (tx) => {
+      const activeOwner = await tx.channelAccount.findFirst({
+        where: {
+          channelType: 'Telegram',
+          phoneOrUsername: profile.username,
+          status: 'connected',
+        },
+        select: { id: true, customerId: true },
+      });
+      if (activeOwner && activeOwner.customerId !== customerId) {
+        throw new ConflictError('This Telegram bot is already connected to another workspace');
+      }
+
+      const existing = await tx.channelAccount.findFirst({
+        where: { customerId, channelType: 'Telegram' },
+        select: { id: true },
+      });
+
+      const payload = {
+        businessName: profile.firstName,
+        phoneOrUsername: profile.username,
+        botTokenEncrypted: encryptedToken,
+        status: 'connected' as const,
+        webhookSubscribed: false,
+        lastErrorCode: null,
+        lastErrorMessage: null,
+        lastSyncedAt: now,
+      };
+
+      const channel = existing
+        ? await tx.channelAccount.update({
+            where: { id: existing.id },
+            data: payload,
+            select: SAFE_CHANNEL_SELECT,
+          })
+        : await tx.channelAccount.create({
+            data: {
+              customerId,
+              channelType: 'Telegram',
+              ...payload,
+            },
+            select: SAFE_CHANNEL_SELECT,
+          });
+
+      await tx.auditLog.create({
+        data: {
+          customerId,
+          actorUserId: actor.userId,
+          action: 'CHANNEL_TELEGRAM_CONNECT',
+          resourceType: 'ChannelAccount',
+          resourceId: channel.id,
+          ipAddress: actor.ipAddress?.slice(0, 64),
+          userAgent: actor.userAgent?.slice(0, 255),
+          afterState: {
+            channelType: 'Telegram',
+            botUsername: profile.username,
+            botId: profile.id,
+          },
+        },
+      });
+
+      return channel;
+    });
+
+    const webhookUrl = this.resolveTelegramWebhookUrl(savedChannel.id);
+    const webhookSecret = this.deriveTelegramWebhookSecret(savedChannel.id);
+    if (webhookUrl && webhookSecret) {
+      try {
+        await this.telegramClient.setWebhook(dto.botToken, webhookUrl, webhookSecret);
+        return await prisma.channelAccount.update({
+          where: { id: savedChannel.id },
+          data: { webhookSubscribed: true, lastErrorCode: null, lastErrorMessage: null },
+          select: SAFE_CHANNEL_SELECT,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Telegram webhook registration failed';
+        return await prisma.channelAccount.update({
+          where: { id: savedChannel.id },
+          data: {
+            webhookSubscribed: false,
+            lastErrorCode: 'WEBHOOK_SETUP_FAILED',
+            lastErrorMessage: msg.slice(0, 255),
+          },
+          select: SAFE_CHANNEL_SELECT,
+        });
+      }
+    }
+
+    return savedChannel;
+  }
+
+  async disconnectTelegram(
+    customerId: string,
+    dto: DisconnectTelegramDto,
+    actor: ChannelActorContext
+  ) {
+    const prisma = this.getPrisma();
+    const existing = await prisma.channelAccount.findFirst({
+      where: {
+        customerId,
+        channelType: 'Telegram',
+        ...(dto.channelAccountId ? { id: dto.channelAccountId } : {}),
+      },
+      select: { id: true, botTokenEncrypted: true },
+    });
+
+    if (!existing) {
+      throw new NotFoundError('Telegram channel account not found');
+    }
+
+    if (existing.botTokenEncrypted) {
+      try {
+        const token = decryptSecret(existing.botTokenEncrypted, this.env);
+        if (token) {
+          await this.telegramClient.deleteWebhook(token).catch(() => {});
+        }
+      } catch {
+        // Proceed with local disconnect even if token decryption or deleteWebhook fails
+      }
+    }
+
+    return prisma.$transaction(async (tx) => {
+      const updated = await tx.channelAccount.update({
+        where: { id: existing.id },
+        data: {
+          status: 'disconnected',
+          webhookSubscribed: false,
+          botTokenEncrypted: null,
+        },
+        select: SAFE_CHANNEL_SELECT,
+      });
+
+      await tx.auditLog.create({
+        data: {
+          customerId,
+          actorUserId: actor.userId,
+          action: 'CHANNEL_TELEGRAM_DISCONNECT',
+          resourceType: 'ChannelAccount',
+          resourceId: updated.id,
+          ipAddress: actor.ipAddress?.slice(0, 64),
+          userAgent: actor.userAgent?.slice(0, 255),
+        },
+      });
+
+      return updated;
+    });
+  }
+
+  async listTelegramSubscribers(customerId: string) {
+    const prisma = this.getPrisma();
+
+    const [conversations, contacts] = await Promise.all([
+      prisma.conversation.findMany({
+        where: { customerId, channel: 'Telegram' },
+        select: {
+          id: true,
+          externalContactId: true,
+          optedOut: true,
+          lastInboundAt: true,
+          lastMessageAt: true,
+          lead: { select: { name: true } },
+        },
+        orderBy: { updatedAt: 'desc' },
+        take: 1000,
+      }),
+      prisma.contact.findMany({
+        where: { customerId, channel: 'Telegram', deletedAt: null },
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          consentStatus: true,
+          lastContactedAt: true,
+          createdAt: true,
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 1000,
+      }),
+    ]);
+
+    const contactByChatId = new Map<
+      string,
+      { id: string; name: string; consentStatus: string; lastContactedAt: Date | null }
+    >();
+    const optedOutChatIds = new Set<string>();
+
+    for (const ct of contacts) {
+      const chatId = ct.phone.replace(/^tg:/i, '').trim();
+      if (!chatId) continue;
+      if (ct.consentStatus === 'Opted_Out') {
+        optedOutChatIds.add(chatId);
+      }
+      if (!contactByChatId.has(chatId)) {
+        contactByChatId.set(chatId, {
+          id: ct.id,
+          name: ct.name,
+          consentStatus: ct.consentStatus,
+          lastContactedAt: ct.lastContactedAt,
+        });
+      }
+    }
+
+    const subscribersByChatId = new Map<
+      string,
+      {
+        chatId: string;
+        name: string;
+        conversationId: string | null;
+        contactId: string | null;
+        consentStatus: string;
+        lastActiveAt: Date | null;
+      }
+    >();
+
+    for (const conv of conversations) {
+      const chatId = conv.externalContactId.replace(/^tg:/i, '').trim();
+      if (!chatId) continue;
+      if (conv.optedOut) {
+        optedOutChatIds.add(chatId);
+        continue;
+      }
+      if (optedOutChatIds.has(chatId)) continue;
+
+      const ct = contactByChatId.get(chatId);
+      subscribersByChatId.set(chatId, {
+        chatId,
+        name: ct?.name || conv.lead?.name || `Telegram User (${chatId})`,
+        conversationId: conv.id,
+        contactId: ct?.id ?? null,
+        consentStatus: ct?.consentStatus ?? 'Opted_In',
+        lastActiveAt: conv.lastInboundAt || conv.lastMessageAt || ct?.lastContactedAt || null,
+      });
+    }
+
+    for (const [chatId, ct] of contactByChatId.entries()) {
+      if (optedOutChatIds.has(chatId) || subscribersByChatId.has(chatId)) continue;
+      if (ct.consentStatus !== 'Opted_In') continue;
+      subscribersByChatId.set(chatId, {
+        chatId,
+        name: ct.name,
+        conversationId: null,
+        contactId: ct.id,
+        consentStatus: ct.consentStatus,
+        lastActiveAt: ct.lastContactedAt,
+      });
+    }
+
+    return Array.from(subscribersByChatId.values());
   }
 }

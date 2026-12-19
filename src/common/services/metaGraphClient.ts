@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { getEnv, type AppEnv } from '../../config/env';
 
 export interface SendWhatsAppMessageParams {
@@ -40,7 +41,8 @@ export class MetaGraphError extends Error {
   constructor(
     message: string,
     public readonly statusCode: number,
-    public readonly metaCode?: number
+    public readonly metaCode?: number,
+    public readonly retryAfterSec?: number
   ) {
     super(message);
     this.name = 'MetaGraphError';
@@ -159,10 +161,13 @@ export class MetaGraphClient {
     } & T;
 
     if (!response.ok) {
+      const retryHeader = response.headers?.get?.('retry-after');
+      const parsedRetry = retryHeader ? Number.parseInt(retryHeader, 10) : Number.NaN;
       throw new MetaGraphError(
         data?.error?.message || `Meta Graph API error (${response.status})`,
         response.status,
-        data?.error?.code
+        data?.error?.code,
+        Number.isFinite(parsedRetry) && parsedRetry > 0 ? parsedRetry : undefined
       );
     }
 
@@ -284,14 +289,39 @@ export class MetaGraphClient {
     wabaId: string;
     accessToken: string;
   }): Promise<MetaTemplateSummary[]> {
-    const res = await this.requestJson<{ data?: MetaTemplateSummary[] }>(
-      this.buildUrl(
-        `/${params.wabaId}/message_templates?fields=id,name,language,status,category,components,rejected_reason&limit=100`
-      ),
-      params.accessToken,
-      { method: 'GET' }
+    const allTemplates: MetaTemplateSummary[] = [];
+    let nextUrl: string | undefined = this.buildUrl(
+      `/${params.wabaId}/message_templates?fields=id,name,language,status,category,components,rejected_reason&limit=100`
     );
-    return Array.isArray(res.data) ? res.data : [];
+    let pageCount = 0;
+    const maxPages = 50;
+
+    while (nextUrl && pageCount < maxPages) {
+      let res: { data?: MetaTemplateSummary[]; paging?: { next?: string } };
+      try {
+        res = await this.requestJson<{ data?: MetaTemplateSummary[]; paging?: { next?: string } }>(
+          nextUrl,
+          params.accessToken,
+          { method: 'GET' }
+        );
+      } catch (err) {
+        if (pageCount === 0) {
+          throw err;
+        }
+        break;
+      }
+      if (Array.isArray(res.data)) {
+        allTemplates.push(...res.data);
+      }
+      const candidateNext = res.paging?.next;
+      nextUrl =
+        typeof candidateNext === 'string' && candidateNext.startsWith('https://')
+          ? candidateNext
+          : undefined;
+      pageCount += 1;
+    }
+
+    return allTemplates;
   }
 
   private async requestPublicJson<T>(url: string, init: RequestInit = {}): Promise<T> {
@@ -309,10 +339,13 @@ export class MetaGraphClient {
     } & T;
 
     if (!response.ok) {
+      const retryHeader = response.headers?.get?.('retry-after');
+      const parsedRetry = retryHeader ? Number.parseInt(retryHeader, 10) : Number.NaN;
       throw new MetaGraphError(
         data?.error?.message || `Meta Graph API error (${response.status})`,
         response.status,
-        data?.error?.code
+        data?.error?.code,
+        Number.isFinite(parsedRetry) && parsedRetry > 0 ? parsedRetry : undefined
       );
     }
 
@@ -651,6 +684,125 @@ export class MetaGraphClient {
         body: JSON.stringify({
           recipient: { comment_id: params.commentId },
           message: { text: params.message },
+        }),
+      }
+    );
+  }
+
+  async getAdAccounts(params: {
+    accessToken: string;
+  }): Promise<Array<{ id: string; account_id: string; name?: string; currency?: string; account_status?: number }>> {
+    const res = await this.requestJson<{
+      data?: Array<{ id: string; account_id: string; name?: string; currency?: string; account_status?: number }>;
+    }>(
+      this.buildUrl('/me/adaccounts?fields=id,account_id,name,currency,account_status&limit=50'),
+      params.accessToken,
+      { method: 'GET' }
+    );
+    return Array.isArray(res.data) ? res.data : [];
+  }
+
+  async getAdCampaignsWithInsights(params: {
+    adAccountId: string;
+    accessToken: string;
+  }): Promise<
+    Array<{
+      id: string;
+      name: string;
+      status: string;
+      effective_status?: string;
+      daily_budget?: string;
+      lifetime_budget?: string;
+      insights?: { data?: Array<{ spend?: string; impressions?: string; clicks?: string }> };
+    }>
+  > {
+    const cleanId = params.adAccountId.startsWith('act_')
+      ? params.adAccountId
+      : `act_${params.adAccountId}`;
+    const res = await this.requestJson<{
+      data?: Array<{
+        id: string;
+        name: string;
+        status: string;
+        effective_status?: string;
+        daily_budget?: string;
+        lifetime_budget?: string;
+        insights?: { data?: Array<{ spend?: string; impressions?: string; clicks?: string }> };
+      }>;
+    }>(
+      this.buildUrl(
+        `/${cleanId}/campaigns?fields=id,name,status,effective_status,daily_budget,lifetime_budget,insights.date_preset(last_30d){spend,impressions,clicks}&limit=50`
+      ),
+      params.accessToken,
+      { method: 'GET' }
+    );
+    return Array.isArray(res.data) ? res.data : [];
+  }
+
+  async updateAdCampaign(params: {
+    campaignId: string;
+    accessToken: string;
+    status?: 'ACTIVE' | 'PAUSED';
+    dailyBudgetCents?: number;
+  }): Promise<{ success?: boolean }> {
+    const payload: Record<string, unknown> = {};
+    if (params.status) payload.status = params.status;
+    if (params.dailyBudgetCents !== undefined) {
+      payload.daily_budget = Math.round(params.dailyBudgetCents);
+    }
+    return this.requestJson<{ success?: boolean }>(
+      this.buildUrl(`/${params.campaignId}`),
+      params.accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  }
+
+  async sendConversionEvent(params: {
+    pixelId: string;
+    accessToken: string;
+    eventName: string;
+    eventTime: number;
+    eventId: string;
+    actionSource?: 'business_messaging' | 'website' | 'system_generated';
+    phone?: string;
+    email?: string;
+    ctwaClid?: string;
+    customData?: Record<string, unknown>;
+  }): Promise<{ events_received?: number; fbtrace_id?: string }> {
+    const hashSha256 = (val: string) =>
+      crypto.createHash('sha256').update(val.trim().toLowerCase()).digest('hex');
+
+    const userData: Record<string, unknown> = {};
+    if (params.phone) {
+      const digits = params.phone.replace(/\D/g, '');
+      if (digits) userData.ph = [hashSha256(digits)];
+    }
+    if (params.email) {
+      userData.em = [hashSha256(params.email)];
+    }
+    if (params.ctwaClid) {
+      userData.ctwa_clid = params.ctwaClid;
+    }
+
+    return this.requestJson<{ events_received?: number; fbtrace_id?: string }>(
+      this.buildUrl(`/${encodeURIComponent(params.pixelId)}/events`),
+      params.accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          data: [
+            {
+              event_name: params.eventName,
+              event_time: params.eventTime,
+              event_id: params.eventId,
+              action_source: params.actionSource ?? 'business_messaging',
+              user_data: userData,
+              ...(params.customData ? { custom_data: params.customData } : {}),
+            },
+          ],
         }),
       }
     );

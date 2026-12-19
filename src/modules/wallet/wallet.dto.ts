@@ -62,7 +62,9 @@ export const walletWebhookDtoSchema = z
   .object({
     customerId: z.string().uuid('Valid customerId is required'),
     gatewayReference: z.string().trim().min(4).max(191),
+    orderId: z.string().trim().min(4).max(191).optional(),
     amount: z.coerce.number().positive('Amount must be greater than 0').max(100000),
+    currency: z.string().trim().min(3).max(16).optional(),
     paymentMethod: z.string().trim().min(2).max(64).default('Razorpay'),
     status: z.enum(['Success', 'Failed']).default('Success'),
     invoiceNumber: z.string().trim().max(64).optional(),

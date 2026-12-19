@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
 import request from 'supertest';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/app';
 import { ACTIVE_ROLES, DASHBOARD_TIERS } from '../../src/common/constants/roles';
 import { signAccessToken } from '../../src/common/utils/jwt';
@@ -88,8 +88,24 @@ function createMockPrisma() {
           })),
       count: async ({ where }: { where?: { customerId?: string } }) =>
         transactions.filter((t) => !where?.customerId || t.customerId === where.customerId).length,
-      findUnique: async ({ where }: { where: { gatewayReference: string } }) =>
-        transactions.find((t) => t.gatewayReference === where.gatewayReference) ?? null,
+      findUnique: async ({ where }: { where: { id?: string; gatewayReference?: string } }) =>
+        transactions.find(
+          (t) =>
+            (where.id ? t.id === where.id : false) ||
+            (where.gatewayReference ? t.gatewayReference === where.gatewayReference : false)
+        ) ?? null,
+      findFirst: async ({
+        where,
+      }: {
+        where: { customerId?: string; status?: string; note?: { contains?: string } };
+      }) =>
+        transactions.find(
+          (t) =>
+            (!where.customerId || t.customerId === where.customerId) &&
+            (!where.status || t.status === where.status) &&
+            (!where.note?.contains ||
+              (typeof t.note === 'string' && t.note.includes(where.note.contains)))
+        ) ?? null,
       create: async ({ data }: { data: Record<string, unknown> }) => {
         const created = {
           id: `tx-${transactions.length + 1}`,
@@ -100,6 +116,12 @@ function createMockPrisma() {
         };
         transactions.push(created);
         return created;
+      },
+      update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+        const row = transactions.find((t) => t.id === where.id);
+        if (!row) throw new Error('Transaction not found');
+        Object.assign(row, data);
+        return row;
       },
     },
     auditLog: {
@@ -120,7 +142,17 @@ function createMockPrisma() {
           ]
         : [];
     },
-    $transaction: async <T>(arg: (tx: unknown) => Promise<T>) => arg(mockPrisma),
+    $transaction: (() => {
+      let txQueue = Promise.resolve();
+      return async <T>(arg: (tx: unknown) => Promise<T>): Promise<T> => {
+        const run = txQueue.then(() => arg(mockPrisma));
+        txQueue = run.then(
+          () => undefined,
+          () => undefined
+        );
+        return run;
+      };
+    })(),
   };
 
   return { prisma: mockPrisma as unknown as PrismaClient, customers, pricing, transactions, auditLogs };
@@ -278,5 +310,287 @@ describe('Wallet & Billing Modules Integration', () => {
       .send({ category: 'Marketing', unitPrice: 0.05 });
     expect(pricingRes.status).toBe(200);
     expect(pricingRes.body.data.unitPrice).toBe(0.05);
+  });
+
+  it('persists pending Razorpay recharge orders, rejects amount/currency/signature mismatches & cross-tenant access, and handles payment.failed & duplicate webhooks idempotently', async () => {
+    const rzpKeySecret = 'rzp_test_secret_1234567890';
+    const rzpWebhookSecret = 'rzp_webhook_secret_123456';
+    const rzpEnv = parseEnv({
+      NODE_ENV: 'test',
+      LOG_LEVEL: 'silent',
+      API_PREFIX: '/api/v1',
+      CORS_ORIGINS: 'http://localhost:3000',
+      JWT_ACCESS_SECRET: 'test-access-secret-with-at-least-32-characters',
+      JWT_REFRESH_SECRET: 'test-refresh-secret-with-at-least-32-characters',
+      RAZORPAY_KEY_ID: 'rzp_test_key_123',
+      RAZORPAY_KEY_SECRET: rzpKeySecret,
+      RAZORPAY_WEBHOOK_SECRET: rzpWebhookSecret,
+    });
+
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: 'order_rzp_1001', amount: 50000, currency: 'INR' }),
+    });
+    const rzpWalletService = new WalletService(
+      () => mockStore.prisma,
+      rzpEnv,
+      fetchMock as unknown as typeof fetch
+    );
+    const rzpApp = createApp({ env: rzpEnv, walletService: rzpWalletService });
+
+    const cust1AdminToken = signAccessToken(
+      {
+        sub: UUID_ADMIN_1,
+        customerId: UUID_CUST_1,
+        role: ACTIVE_ROLES.CUSTOMER_ADMIN,
+        dashboardTier: DASHBOARD_TIERS.CUSTOMER_ADMIN,
+        email: 'admin1@acme.com',
+      },
+      rzpEnv
+    );
+    const cust2AdminToken = signAccessToken(
+      {
+        sub: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+        customerId: UUID_CUST_2,
+        role: ACTIVE_ROLES.CUSTOMER_ADMIN,
+        dashboardTier: DASHBOARD_TIERS.CUSTOMER_ADMIN,
+        email: 'admin2@beta.com',
+      },
+      rzpEnv
+    );
+
+    // 1. Create recharge intent -> persists Pending order in WalletTransaction
+    const intentRes = await request(rzpApp)
+      .post('/api/v1/wallet/recharge-intent')
+      .set('Authorization', `Bearer ${cust1AdminToken}`)
+      .send({ amount: 500, paymentMethod: 'Razorpay', currency: 'INR' });
+    expect(intentRes.status).toBe(201);
+    expect(intentRes.body.data.orderId).toBe('order_rzp_1001');
+    const pendingRow = mockStore.transactions.find((t) => t.gatewayReference === 'order_rzp_1001');
+    expect(pendingRow).toBeDefined();
+    expect(pendingRow?.status).toBe('Held');
+    expect(pendingRow?.amount).toBe('500.0000');
+
+    const paymentId = 'pay_rzp_9001';
+    const validSig = crypto
+      .createHmac('sha256', rzpKeySecret)
+      .update(`order_rzp_1001|${paymentId}`)
+      .digest('hex');
+
+    // 2. Invalid signature -> 401
+    const badSigRes = await request(rzpApp)
+      .post('/api/v1/wallet/razorpay-verify')
+      .set('Authorization', `Bearer ${cust1AdminToken}`)
+      .send({
+        razorpayOrderId: 'order_rzp_1001',
+        razorpayPaymentId: paymentId,
+        razorpaySignature: 'invalid_signature_value',
+        amount: 500,
+        currency: 'INR',
+      });
+    expect(badSigRes.status).toBe(401);
+    expect(mockStore.customers[0].walletBalance).toBe('100.0000');
+
+    // 3. Cross-tenant verify -> 403
+    const crossTenantRes = await request(rzpApp)
+      .post('/api/v1/wallet/razorpay-verify')
+      .set('Authorization', `Bearer ${cust2AdminToken}`)
+      .send({
+        razorpayOrderId: 'order_rzp_1001',
+        razorpayPaymentId: paymentId,
+        razorpaySignature: validSig,
+        amount: 500,
+        currency: 'INR',
+      });
+    expect(crossTenantRes.status).toBe(403);
+    expect(mockStore.customers[0].walletBalance).toBe('100.0000');
+
+    // 4. Amount mismatch (client sends 5000 instead of persisted 500) -> 400
+    const amountMismatchRes = await request(rzpApp)
+      .post('/api/v1/wallet/razorpay-verify')
+      .set('Authorization', `Bearer ${cust1AdminToken}`)
+      .send({
+        razorpayOrderId: 'order_rzp_1001',
+        razorpayPaymentId: paymentId,
+        razorpaySignature: validSig,
+        amount: 5000,
+        currency: 'INR',
+      });
+    expect(amountMismatchRes.status).toBe(400);
+    expect(mockStore.customers[0].walletBalance).toBe('100.0000');
+
+    // 5. Currency mismatch -> 400
+    const currencyMismatchRes = await request(rzpApp)
+      .post('/api/v1/wallet/razorpay-verify')
+      .set('Authorization', `Bearer ${cust1AdminToken}`)
+      .send({
+        razorpayOrderId: 'order_rzp_1001',
+        razorpayPaymentId: paymentId,
+        razorpaySignature: validSig,
+        amount: 500,
+        currency: 'USD',
+      });
+    expect(currencyMismatchRes.status).toBe(400);
+
+    // 6. Valid verify -> credits 500 once (100 -> 600) and transitions Pending -> Success
+    const verifyRes = await request(rzpApp)
+      .post('/api/v1/wallet/razorpay-verify')
+      .set('Authorization', `Bearer ${cust1AdminToken}`)
+      .send({
+        razorpayOrderId: 'order_rzp_1001',
+        razorpayPaymentId: paymentId,
+        razorpaySignature: validSig,
+        amount: 500,
+        currency: 'INR',
+      });
+    expect(verifyRes.status).toBe(200);
+    expect(verifyRes.body.data.idempotent).toBe(false);
+    expect(mockStore.customers[0].walletBalance).toBe('600.0000');
+    expect(pendingRow?.status).toBe('Success');
+
+    // 7. Duplicate Razorpay payment.captured webhook -> idempotent, no duplicate credit
+    const capturedPayload = {
+      event: 'payment.captured',
+      payload: {
+        payment: {
+          entity: {
+            id: paymentId,
+            order_id: 'order_rzp_1001',
+            amount: 50000,
+            currency: 'INR',
+            status: 'captured',
+            notes: { customerId: UUID_CUST_1 },
+          },
+        },
+      },
+    };
+    const capturedSig = crypto
+      .createHmac('sha256', rzpWebhookSecret)
+      .update(JSON.stringify(capturedPayload))
+      .digest('hex');
+
+    const dupWebhookRes = await request(rzpApp)
+      .post('/api/v1/wallet/webhook')
+      .set('x-razorpay-signature', capturedSig)
+      .send(capturedPayload);
+    expect(dupWebhookRes.status).toBe(200);
+    expect(dupWebhookRes.body.data.idempotent).toBe(true);
+    expect(mockStore.customers[0].walletBalance).toBe('600.0000');
+
+    // 8. payment.failed webhook -> marks Failed and does NOT credit balance
+    const failFetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: 'order_rzp_fail_1', amount: 20000, currency: 'INR' }),
+    });
+    const failWalletService = new WalletService(
+      () => mockStore.prisma,
+      rzpEnv,
+      failFetchMock as unknown as typeof fetch
+    );
+    const failApp = createApp({ env: rzpEnv, walletService: failWalletService });
+
+    await request(failApp)
+      .post('/api/v1/wallet/recharge-intent')
+      .set('Authorization', `Bearer ${cust1AdminToken}`)
+      .send({ amount: 200, paymentMethod: 'Razorpay', currency: 'INR' });
+
+    const failedPayload = {
+      event: 'payment.failed',
+      payload: {
+        payment: {
+          entity: {
+            id: 'pay_rzp_failed_1',
+            order_id: 'order_rzp_fail_1',
+            amount: 20000,
+            currency: 'INR',
+            status: 'failed',
+            error_description: 'Insufficient funds in card',
+            notes: { customerId: UUID_CUST_1 },
+          },
+        },
+      },
+    };
+    const failedSig = crypto
+      .createHmac('sha256', rzpWebhookSecret)
+      .update(JSON.stringify(failedPayload))
+      .digest('hex');
+
+    const failWebhookRes = await request(failApp)
+      .post('/api/v1/wallet/webhook')
+      .set('x-razorpay-signature', failedSig)
+      .send(failedPayload);
+    expect(failWebhookRes.status).toBe(200);
+    expect(failWebhookRes.body.data.transaction.status).toBe('Failed');
+    expect(mockStore.customers[0].walletBalance).toBe('600.0000');
+
+    // 7. Concurrent payment.captured + order.paid webhooks for same order credit balance only once
+    await request(failApp)
+      .post('/api/v1/wallet/recharge-intent')
+      .set('Authorization', `Bearer ${cust1AdminToken}`)
+      .send({ amount: 200, paymentMethod: 'Razorpay', currency: 'INR' });
+    // Adjust gatewayReference of second order to distinct ID
+    const secondHeld = mockStore.transactions.filter((t) => t.status === 'Held').slice(-1)[0];
+    if (secondHeld) {
+      secondHeld.gatewayReference = 'order_rzp_conc_1';
+    }
+
+    const concCapturedPayload = {
+      event: 'payment.captured',
+      payload: {
+        payment: {
+          entity: {
+            id: 'pay_rzp_conc_1',
+            order_id: 'order_rzp_conc_1',
+            amount: 20000,
+            currency: 'INR',
+            status: 'captured',
+            notes: { customerId: UUID_CUST_1 },
+          },
+        },
+      },
+    };
+    const concOrderPaidPayload = {
+      event: 'order.paid',
+      payload: {
+        payment: {
+          entity: {
+            id: 'pay_rzp_conc_2',
+            order_id: 'order_rzp_conc_1',
+            amount: 20000,
+            currency: 'INR',
+            status: 'captured',
+          },
+        },
+        order: {
+          entity: {
+            id: 'order_rzp_conc_1',
+            notes: { customerId: UUID_CUST_1 },
+          },
+        },
+      },
+    };
+    const capSig = crypto
+      .createHmac('sha256', rzpWebhookSecret)
+      .update(JSON.stringify(concCapturedPayload))
+      .digest('hex');
+    const orderSig = crypto
+      .createHmac('sha256', rzpWebhookSecret)
+      .update(JSON.stringify(concOrderPaidPayload))
+      .digest('hex');
+
+    const [capRes, ordRes] = await Promise.all([
+      request(failApp)
+        .post('/api/v1/wallet/webhook')
+        .set('x-razorpay-signature', capSig)
+        .send(concCapturedPayload),
+      request(failApp)
+        .post('/api/v1/wallet/webhook')
+        .set('x-razorpay-signature', orderSig)
+        .send(concOrderPaidPayload),
+    ]);
+    expect(capRes.status).toBe(200);
+    expect(ordRes.status).toBe(200);
+    expect(mockStore.customers[0].walletBalance).toBe('800.0000');
+    expect([capRes.body.data.idempotent, ordRes.body.data.idempotent].sort()).toEqual([false, true]);
   });
 });

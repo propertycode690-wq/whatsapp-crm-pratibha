@@ -24,4 +24,16 @@ export class WebhooksController {
     const result = await this.webhooksService.ingestMetaWebhook(rawBody, req.body ?? {});
     sendSuccess(res, result);
   };
+
+  receiveTelegram = async (req: Request, res: Response): Promise<void> => {
+    const channelAccountId = String(req.params.channelAccountId ?? '');
+    const secretToken = req.get('x-telegram-bot-api-secret-token');
+    this.webhooksService.verifyTelegramSecret(channelAccountId, secretToken);
+
+    const result = await this.webhooksService.ingestTelegramWebhook(
+      channelAccountId,
+      req.body ?? {}
+    );
+    sendSuccess(res, result);
+  };
 }

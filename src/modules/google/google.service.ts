@@ -1,6 +1,6 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
-import { BadRequestError, ConflictError, NotFoundError } from '../../common/errors/AppError';
+import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../common/errors/AppError';
 import { encryptSecret } from '../../common/utils/crypto';
 import { buildCsv, parseCsv } from '../../common/utils/csv';
 import {
@@ -30,6 +30,8 @@ export const googlePlacesSearchDtoSchema = z
     keyword: z.string().trim().min(2).max(191),
     category: z.string().trim().max(128).optional(),
     location: z.string().trim().max(191).optional(),
+    radiusMeters: z.coerce.number().int().min(100).max(50000).optional(),
+    provider: z.enum(['auto', 'official', 'scraper']).optional().default('auto'),
     depth: z.coerce.number().int().min(1).max(20).optional().default(5),
     extractEmails: z.boolean().optional().default(true),
   })
@@ -58,6 +60,14 @@ export const importBusinessesDtoSchema = z
     customerId: z.string().uuid().optional(),
     businessIds: z.array(z.string().uuid()).min(1).max(200),
     duplicateStrategy: z.enum(['skip', 'update', 'merge']).optional().default('skip'),
+    optInRecorded: z.boolean().optional(),
+    optInText: z.string().trim().max(255).optional(),
+  })
+  .strict();
+
+export const updateBusinessStatusDtoSchema = z
+  .object({
+    status: z.enum(['Extracted', 'Contacted', 'Qualified', 'Imported', 'Archived']),
   })
   .strict();
 
@@ -78,6 +88,8 @@ export interface ParsedGoBusinessRow {
 export interface GoogleServiceOptions {
   goScraperClient?: GoScraperClient | null;
   walletService?: WalletService;
+  fetchImpl?: typeof fetch;
+  dailySearchLimit?: number;
   pollIntervalMs?: number;
   maxPollAttempts?: number;
 }
@@ -153,6 +165,8 @@ export function parseGoScraperCsv(csvText: string): ParsedGoBusinessRow[] {
 export class GoogleService {
   private readonly walletService: WalletService;
   private readonly customGoClient?: GoScraperClient | null;
+  private readonly fetchImpl: typeof fetch;
+  private readonly dailySearchLimit: number;
   private readonly pollIntervalMs: number;
   private readonly maxPollAttempts: number;
 
@@ -163,6 +177,8 @@ export class GoogleService {
   ) {
     this.walletService = options.walletService ?? new WalletService(getPrisma, env);
     this.customGoClient = options.goScraperClient;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.dailySearchLimit = options.dailySearchLimit ?? 25;
     this.pollIntervalMs = options.pollIntervalMs ?? 3_000;
     this.maxPollAttempts = options.maxPollAttempts ?? 120;
   }
@@ -311,12 +327,285 @@ export class GoogleService {
     return { deleted: true, id: existing.id };
   }
 
+  private startOfUtcDay(): Date {
+    const now = new Date();
+    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  }
+
+  private async countDailySearches(prisma: PrismaClient, customerId: string): Promise<number> {
+    const dayStart = this.startOfUtcDay();
+    const rows = await prisma.googlePlacesSearch.findMany({
+      where: { customerId },
+      select: { id: true, createdAt: true },
+    });
+    return rows.filter((r) => new Date(r.createdAt) >= dayStart).length;
+  }
+
+  async getQuotaSummary(customerId: string | null) {
+    if (!customerId) throw new BadRequestError('customerId is required');
+    const prisma = this.getPrisma();
+    const [dailyUsed, pricing, customer] = await Promise.all([
+      this.countDailySearches(prisma, customerId),
+      prisma.messagePricing.findUnique({
+        where: { category: 'LeadFinder_Search' },
+        select: { unitPrice: true },
+      }),
+      prisma.customer.findFirst({
+        where: { id: customerId, deletedAt: null },
+        select: { walletBalance: true },
+      }),
+    ]);
+
+    return {
+      dailyUsed,
+      dailyLimit: this.dailySearchLimit,
+      remainingToday: Math.max(0, this.dailySearchLimit - dailyUsed),
+      unitCost: Number(pricing?.unitPrice ?? 0),
+      currency: 'USD',
+      walletBalance: Number(customer?.walletBalance ?? 0),
+      googlePlacesConfigured: Boolean(this.env.GOOGLE_PLACES_API_KEY),
+    };
+  }
+
+  private async fetchOfficialPlaceDetails(placeId: string) {
+    if (!this.env.GOOGLE_PLACES_API_KEY) return null;
+    const url = `https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`;
+    const res = await this.fetchImpl(url, {
+      method: 'GET',
+      headers: {
+        'X-Goog-Api-Key': this.env.GOOGLE_PLACES_API_KEY,
+        'X-Goog-FieldMask':
+          'id,displayName,formattedAddress,nationalPhoneNumber,internationalPhoneNumber,websiteUri,rating,userRatingCount,googleMapsUri,primaryTypeDisplayName',
+      },
+    });
+    if (!res.ok) {
+      throw new BadRequestError(`Google Places API detail lookup failed (${res.status})`);
+    }
+    const p = (await res.json()) as {
+      id?: string;
+      displayName?: { text?: string };
+      formattedAddress?: string;
+      nationalPhoneNumber?: string;
+      internationalPhoneNumber?: string;
+      websiteUri?: string;
+      rating?: number;
+      userRatingCount?: number;
+      googleMapsUri?: string;
+      primaryTypeDisplayName?: { text?: string };
+    };
+    return {
+      placeId: p.id || placeId,
+      name: p.displayName?.text || placeId,
+      category: p.primaryTypeDisplayName?.text ?? null,
+      address: p.formattedAddress ?? null,
+      phone: p.internationalPhoneNumber || p.nationalPhoneNumber || null,
+      website: p.websiteUri ?? null,
+      rating: typeof p.rating === 'number' ? p.rating : null,
+      reviewCount: typeof p.userRatingCount === 'number' ? p.userRatingCount : 0,
+      googleMapsUri: p.googleMapsUri ?? null,
+      attribution: 'Powered by Google',
+    };
+  }
+
   async searchPlaces(
     customerId: string | null,
     dto: z.infer<typeof googlePlacesSearchDtoSchema>
   ) {
     if (!customerId) throw new BadRequestError('customerId is required');
     const prisma = this.getPrisma();
+
+    // LF-4: Enforce daily search quota per workspace
+    const dailyUsed = await this.countDailySearches(prisma, customerId);
+    if (dailyUsed >= this.dailySearchLimit) {
+      throw new BadRequestError(
+        `Daily Lead Finder search quota exceeded (${dailyUsed}/${this.dailySearchLimit})`
+      );
+    }
+
+    const useOfficialPlacesApi =
+      dto.provider === 'official' ||
+      (dto.provider === 'auto' && Boolean(this.env.GOOGLE_PLACES_API_KEY));
+
+    if (useOfficialPlacesApi) {
+      if (!this.env.GOOGLE_PLACES_API_KEY) {
+        const searchRecord = await prisma.googlePlacesSearch.create({
+          data: {
+            customerId,
+            keyword: dto.keyword,
+            category: dto.category ?? null,
+            location: dto.location ?? null,
+            totalFound: 0,
+            status: 'NotConfigured',
+          },
+        });
+        return {
+          search: searchRecord,
+          configured: false,
+          provider: 'official_places_api',
+          attribution: 'Powered by Google',
+          results: [],
+        };
+      }
+
+      const pricingRow = await prisma.messagePricing.findUnique({
+        where: { category: 'LeadFinder_Search' },
+        select: { unitPrice: true },
+      });
+      if (!pricingRow || Number(pricingRow.unitPrice) <= 0) {
+        throw new BadRequestError(
+          'LeadFinder_Search pricing rate card is not configured or is zero; configure a positive unitPrice in MessagePricing before using Google Places API'
+        );
+      }
+
+      const deduction = await this.walletService.deductForMessage({
+        customerId,
+        category: 'LeadFinder_Search',
+        quantity: 1,
+        note: `Google Places API search: ${dto.keyword}${dto.location ? ` (${dto.location})` : ''}`,
+      });
+      if (!deduction.ok) {
+        throw new BadRequestError(
+          deduction.reason === 'SPEND_CAP_EXCEEDED'
+            ? 'Monthly workspace spend cap exceeded for Lead Finder search'
+            : 'Insufficient wallet balance for Lead Finder search'
+        );
+      }
+
+      const searchRecord = await prisma.googlePlacesSearch.create({
+        data: {
+          customerId,
+          keyword: dto.keyword,
+          category: dto.category ?? null,
+          location: dto.location ?? null,
+          totalFound: 0,
+          status: 'Working',
+        },
+      });
+
+      const queryParts = [dto.keyword];
+      if (dto.category && dto.category !== 'All Categories') queryParts.push(dto.category);
+      if (dto.location) queryParts.push(`in ${dto.location}`);
+      const textQuery = queryParts.join(' ').trim();
+
+      try {
+        const apiRes = await this.fetchImpl('https://places.googleapis.com/v1/places:searchText', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Goog-Api-Key': this.env.GOOGLE_PLACES_API_KEY,
+            'X-Goog-FieldMask':
+              'places.id,places.displayName,places.formattedAddress,places.nationalPhoneNumber,places.internationalPhoneNumber,places.websiteUri,places.rating,places.userRatingCount,places.googleMapsUri,places.primaryTypeDisplayName',
+          },
+          body: JSON.stringify({
+            textQuery,
+            maxResultCount: Math.min(dto.depth ?? 10, 20),
+          }),
+        });
+
+        if (!apiRes.ok) {
+          throw new Error(`Google Places API returned HTTP ${apiRes.status}`);
+        }
+
+        const json = (await apiRes.json()) as {
+          places?: Array<{
+            id?: string;
+            displayName?: { text?: string };
+            formattedAddress?: string;
+            nationalPhoneNumber?: string;
+            internationalPhoneNumber?: string;
+            websiteUri?: string;
+            rating?: number;
+            userRatingCount?: number;
+            googleMapsUri?: string;
+            primaryTypeDisplayName?: { text?: string };
+          }>;
+        };
+
+        const rawPlaces = Array.isArray(json.places) ? json.places : [];
+        const liveResults = [];
+        for (const p of rawPlaces) {
+          if (!p.id) continue;
+          // LF-2: Persist ONLY Place ID + internal status/source; do NOT permanently store restricted Google Places fields
+          const saved = await prisma.googleExtractedBusiness.upsert({
+            where: {
+              customerId_placeId: {
+                customerId,
+                placeId: p.id,
+              },
+            },
+            update: {
+              searchId: searchRecord.id,
+            },
+            create: {
+              customerId,
+              searchId: searchRecord.id,
+              name: p.id.slice(0, 191),
+              placeId: p.id.slice(0, 128),
+              category: null,
+              phone: null,
+              email: null,
+              website: null,
+              address: null,
+              city: null,
+              country: null,
+              rating: null,
+              reviewCount: 0,
+              source: 'Google Places API',
+              status: 'Extracted',
+            },
+          });
+
+          liveResults.push({
+            id: saved.id,
+            placeId: p.id,
+            name: p.displayName?.text || p.id,
+            category: p.primaryTypeDisplayName?.text ?? null,
+            address: p.formattedAddress ?? null,
+            phone: p.internationalPhoneNumber || p.nationalPhoneNumber || null,
+            website: p.websiteUri ?? null,
+            rating: typeof p.rating === 'number' ? p.rating : null,
+            reviewCount: typeof p.userRatingCount === 'number' ? p.userRatingCount : 0,
+            googleMapsUri: p.googleMapsUri ?? null,
+            source: 'Google Places API',
+            status: saved.status,
+            attribution: 'Powered by Google',
+          });
+        }
+
+        const completedSearch = await prisma.googlePlacesSearch.update({
+          where: { id: searchRecord.id },
+          data: {
+            status: 'Completed',
+            totalFound: liveResults.length,
+            completedAt: new Date(),
+          },
+        });
+
+        return {
+          search: completedSearch,
+          configured: true,
+          provider: 'official_places_api',
+          attribution: 'Powered by Google',
+          results: liveResults,
+        };
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : 'Google Places API search failed';
+        await prisma.googlePlacesSearch.update({
+          where: { id: searchRecord.id },
+          data: { status: 'Failed', errorReason: reason, completedAt: new Date() },
+        });
+        if ((deduction.deducted ?? 0) > 0) {
+          await this.walletService.refundSearchDeduction({
+            customerId,
+            searchId: searchRecord.id,
+            amount: deduction.deducted ?? 0,
+            note: `Refund: Google Places API error for search ${searchRecord.id}`,
+          });
+        }
+        throw new BadRequestError(reason);
+      }
+    }
+
     const goClient = this.getGoScraperClient();
 
     if (!goClient) {
@@ -668,6 +957,51 @@ export class GoogleService {
     };
   }
 
+  async getBusinessLiveDetails(customerId: string | null, businessId: string) {
+    if (!customerId) throw new BadRequestError('customerId is required');
+    const prisma = this.getPrisma();
+    const biz = await prisma.googleExtractedBusiness.findFirst({
+      where: { id: businessId, customerId },
+    });
+    if (!biz) {
+      throw new NotFoundError('Business record not found');
+    }
+
+    const liveDetails =
+      biz.placeId && this.env.GOOGLE_PLACES_API_KEY
+        ? await this.fetchOfficialPlaceDetails(biz.placeId)
+        : null;
+
+    return {
+      business: {
+        ...biz,
+        rating: biz.rating !== null ? Number(biz.rating) : null,
+      },
+      liveDetails,
+      attribution: 'Powered by Google',
+    };
+  }
+
+  async updateBusinessStatus(
+    customerId: string | null,
+    businessId: string,
+    dto: z.infer<typeof updateBusinessStatusDtoSchema>
+  ) {
+    if (!customerId) throw new BadRequestError('customerId is required');
+    const prisma = this.getPrisma();
+    const existing = await prisma.googleExtractedBusiness.findFirst({
+      where: { id: businessId, customerId },
+      select: { id: true },
+    });
+    if (!existing) {
+      throw new NotFoundError('Business record not found');
+    }
+    return prisma.googleExtractedBusiness.update({
+      where: { id: existing.id },
+      data: { status: dto.status },
+    });
+  }
+
   async deleteBusinesses(
     customerId: string | null,
     dto: z.infer<typeof deleteExtractedBusinessesDtoSchema>
@@ -698,6 +1032,16 @@ export class GoogleService {
       },
     });
 
+    const hasOfficialPlacesRecords = businesses.some((b) => b.source === 'Google Places API');
+    if (
+      hasOfficialPlacesRecords &&
+      (!dto.optInRecorded || !dto.optInText || dto.optInText.trim().length < 5)
+    ) {
+      throw new BadRequestError(
+        'Recorded opt-in (optInRecorded: true) and consent evidence (optInText >= 5 chars) are required before importing Google Places results into CRM Leads'
+      );
+    }
+
     let imported = 0;
     let updated = 0;
     let skippedNoPhone = 0;
@@ -712,7 +1056,22 @@ export class GoogleService {
     const strategy: SharedLeadDuplicateStrategy = strategyMap[dto.duplicateStrategy ?? 'skip'];
 
     for (const biz of businesses) {
-      const normalizedPhone = biz.phone ? normalizeLeadPhoneE164(biz.phone) : '';
+      let resolvedName = biz.name;
+      let resolvedPhone = biz.phone;
+      let resolvedCategory = biz.category;
+      let resolvedWebsite = biz.website;
+
+      if (biz.source === 'Google Places API' && biz.placeId && !resolvedPhone && this.env.GOOGLE_PLACES_API_KEY) {
+        const live = await this.fetchOfficialPlaceDetails(biz.placeId).catch(() => null);
+        if (live) {
+          resolvedName = live.name || resolvedName;
+          resolvedPhone = live.phone;
+          resolvedCategory = live.category;
+          resolvedWebsite = live.website;
+        }
+      }
+
+      const normalizedPhone = resolvedPhone ? normalizeLeadPhoneE164(resolvedPhone) : '';
       if (!normalizedPhone || normalizedPhone.length < 7) {
         skippedNoPhone += 1;
         continue;
@@ -724,22 +1083,33 @@ export class GoogleService {
           {
             customerId,
             createdByUserId: actorUserId,
-            name: biz.name,
+            name: resolvedName,
             phone: normalizedPhone,
             email: biz.email,
-            companyName: biz.name,
+            companyName: resolvedName,
             country: biz.country,
-            source: 'Google Places',
+            source: biz.source || 'Google Places',
+            ...(dto.optInRecorded ? { consentStatus: 'Opted_In' as const } : {}),
             attribution: {
               externalLeadId: biz.placeId,
-              platform: 'google_maps_scraper',
+              platform: biz.source === 'Google Places API' ? 'google_places_api' : 'google_maps_scraper',
               rawMeta: {
                 extractedBusinessId: biz.id,
                 placeId: biz.placeId,
-                category: biz.category,
-                website: biz.website,
+                category: resolvedCategory,
+                website: resolvedWebsite,
                 city: biz.city,
                 rating: biz.rating !== null ? Number(biz.rating) : null,
+                ...(dto.optInRecorded && dto.optInText
+                  ? {
+                      optInRecorded: true,
+                      optInText: dto.optInText.trim(),
+                      optInAt: new Date().toISOString(),
+                      optInRecordedBy: actorUserId,
+                      optInCustomerId: customerId,
+                      optInSource: biz.source,
+                    }
+                  : {}),
               },
             },
           },
@@ -779,12 +1149,20 @@ export class GoogleService {
   ): Promise<string> {
     if (!customerId) throw new BadRequestError('customerId is required');
     const prisma = this.getPrisma();
-    const where = this.buildBusinessWhere(customerId, query);
-    const rows = await prisma.googleExtractedBusiness.findMany({
-      where,
+    const baseWhere = this.buildBusinessWhere(customerId, query);
+    const allMatching = await prisma.googleExtractedBusiness.findMany({
+      where: baseWhere,
       orderBy: { extractedAt: 'desc' },
       take: 5000,
     });
+
+    const exportableRows = allMatching.filter((r) => r.source !== 'Google Places API');
+    if (allMatching.length > 0 && exportableRows.length === 0) {
+      throw new ForbiddenError(
+        'Google Places API records cannot be bulk-exported; only team-collected or licensed records may be exported.'
+      );
+    }
+    const rows = exportableRows;
 
     return buildCsv(
       ['Name', 'Category', 'Phone', 'Email', 'Website', 'Address', 'City', 'Country', 'Rating', 'Reviews', 'Place ID', 'Status'],

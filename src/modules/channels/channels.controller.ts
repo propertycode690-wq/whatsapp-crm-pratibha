@@ -2,7 +2,9 @@ import type { Request, Response } from 'express';
 import { ForbiddenError, UnauthorizedError } from '../../common/errors/AppError';
 import { sendSuccess } from '../../common/responses/apiResponse';
 import {
+  connectTelegramDtoSchema,
   connectWhatsAppDtoSchema,
+  disconnectTelegramDtoSchema,
   disconnectWhatsAppDtoSchema,
   embeddedSignupWhatsAppDtoSchema,
 } from './channels.dto';
@@ -70,5 +72,33 @@ export class ChannelsController {
       userAgent: req.get('user-agent') ?? undefined,
     });
     sendSuccess(res, channel);
+  };
+
+  connectTelegram = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenant(req);
+    const dto = connectTelegramDtoSchema.parse(req.body);
+    const channel = await this.channelsService.connectTelegram(customerId, dto, {
+      userId: req.user!.userId,
+      ipAddress: req.ip,
+      userAgent: req.get('user-agent') ?? undefined,
+    });
+    sendSuccess(res, channel);
+  };
+
+  disconnectTelegram = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenant(req);
+    const dto = disconnectTelegramDtoSchema.parse(req.body ?? {});
+    const channel = await this.channelsService.disconnectTelegram(customerId, dto, {
+      userId: req.user!.userId,
+      ipAddress: req.ip,
+      userAgent: req.get('user-agent') ?? undefined,
+    });
+    sendSuccess(res, channel);
+  };
+
+  listTelegramSubscribers = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenant(req);
+    const subscribers = await this.channelsService.listTelegramSubscribers(customerId);
+    sendSuccess(res, subscribers);
   };
 }

@@ -302,4 +302,48 @@ describe('Auth Module Integration (/api/v1/auth)', () => {
     expect(logoutRes.status).toBe(200);
     expect(hashToken('sample')).toHaveLength(64);
   });
+
+  it('allows CORS OPTIONS preflight and POST /auth/login for stable Netlify, deploy preview, and localhost origins without wildcards', async () => {
+    const netlifyEnv = {
+      ...testEnv,
+      CORS_ORIGINS: ['https://whatcrmm.netlify.app', 'http://localhost:5173'],
+    };
+    const netlifyApp = createApp({
+      env: netlifyEnv,
+      authService: new AuthService(() => mockStore.prisma, netlifyEnv),
+    });
+
+    const allowedOrigins = [
+      'https://whatcrmm.netlify.app',
+      'https://6b23e4ae65823aa8a617afd3--whatcrmm.netlify.app',
+      'http://localhost:5173',
+    ];
+
+    for (const origin of allowedOrigins) {
+      const preflight = await request(netlifyApp)
+        .options('/api/v1/auth/login')
+        .set('Origin', origin)
+        .set('Access-Control-Request-Method', 'POST')
+        .set('Access-Control-Request-Headers', 'Content-Type, Authorization');
+
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers['access-control-allow-origin']).toBe(origin);
+      expect(preflight.headers['access-control-allow-credentials']).toBe('true');
+
+      const login = await request(netlifyApp)
+        .post('/api/v1/auth/login')
+        .set('Origin', origin)
+        .send({ email: 'admin@acme.com', password: 'AdminPass@123' });
+
+      expect(login.status).toBe(200);
+      expect(login.headers['access-control-allow-origin']).toBe(origin);
+      expect(login.headers['access-control-allow-credentials']).toBe('true');
+    }
+
+    const blocked = await request(netlifyApp)
+      .options('/api/v1/auth/login')
+      .set('Origin', 'https://evil.example.com')
+      .set('Access-Control-Request-Method', 'POST');
+    expect(blocked.headers['access-control-allow-origin']).toBeUndefined();
+  });
 });

@@ -5,6 +5,7 @@ import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { createAuthenticateJwt } from '../../middleware/authenticateJwt';
 import { enforceTenantScope } from '../../middleware/enforceTenantScope';
+import { createRateLimiter } from '../../middleware/rateLimit';
 import { requireDashboardTiers } from '../../middleware/requireRoles';
 import { CampaignsController } from './campaigns.controller';
 import { CampaignsService } from './campaigns.service';
@@ -27,7 +28,18 @@ export function createCampaignsRouter(options: CreateCampaignsRouterOptions = {}
     enforceTenantScope()
   );
 
+  const testSendLimiter = createRateLimiter({
+    name: 'campaign-test-send',
+    windowMs: 60_000,
+    max: 15,
+    env,
+    keyGenerator: (req) => req.tenantCustomerId || req.user?.userId || req.ip || 'unknown',
+  });
+
   router.get('/', asyncHandler(controller.list));
+  router.post('/estimate', asyncHandler(controller.estimate));
+  router.post('/test-send', testSendLimiter, asyncHandler(controller.testSend));
+  router.get('/:id', asyncHandler(controller.getById));
   router.post('/', asyncHandler(controller.create));
   router.patch('/:id', asyncHandler(controller.update));
   router.delete('/:id', asyncHandler(controller.remove));

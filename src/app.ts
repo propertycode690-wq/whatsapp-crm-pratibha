@@ -67,13 +67,24 @@ export function createApp(options: CreateAppOptions = {}): Express {
   const logger = createLogger(env);
   const app = express();
 
+  const allowedOrigins = env.CORS_ORIGINS.map((o) => o.replace(/\/+$/, ''));
+  const allowsWhatcrmmNetlify = allowedOrigins.includes('https://whatcrmm.netlify.app');
+  const isOriginAllowed = (origin: string): boolean => {
+    const normalized = origin.replace(/\/+$/, '');
+    if (allowedOrigins.includes(normalized)) return true;
+    if (allowsWhatcrmmNetlify && /^https:\/\/[a-z0-9-]+--whatcrmm\.netlify\.app$/i.test(normalized)) {
+      return true;
+    }
+    return false;
+  };
+
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(helmet());
   app.use(
     cors({
       origin(origin, callback) {
-        if (!origin || env.CORS_ORIGINS.includes(origin)) {
+        if (!origin || isOriginAllowed(origin)) {
           callback(null, true);
           return;
         }

@@ -11,11 +11,14 @@ import { enforceTenantScope } from '../../middleware/enforceTenantScope';
 import { requireDashboardTiers } from '../../middleware/requireRoles';
 import { createWorkspaceApiKeyDtoSchema, IngestService } from '../ingest/ingest.service';
 import {
+  connectMetaAdsDtoSchema,
   createExternalIntegrationDtoSchema,
   createInstagramRuleDtoSchema,
   IntegrationsService,
   metaConnectPageDtoSchema,
   metaOAuthPagesDtoSchema,
+  sendMetaConversionEventDtoSchema,
+  updateAdCampaignDtoSchema,
   updateExternalIntegrationDtoSchema,
   updateInstagramRuleDtoSchema,
   upsertLeadSourceDtoSchema,
@@ -63,6 +66,43 @@ export function createLeadSourcesRouter(options: CreateIntegrationsRouterOptions
       `${env.CORS_ORIGINS[0]?.replace(/\/+$/, '') || 'http://localhost:5173'}/admin/lead-sources`;
     const sep = redirectBase.includes('?') ? '&' : '?';
     res.redirect(`${redirectBase}${sep}googleSheets=connected`);
+  }));
+
+  router.get('/google-ads/oauth/callback', asyncHandler(async (req, res) => {
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    if (!code || !state) {
+      res.status(400).json({ error: 'Missing Google Ads OAuth code or state' });
+      return;
+    }
+    const result = await service.handleGoogleAdsOAuthCallback(code, state);
+    if (req.accepts('json') && !req.accepts('html')) {
+      sendSuccess(res, result);
+      return;
+    }
+    const redirectBase =
+      env.GOOGLE_OAUTH_SUCCESS_REDIRECT_URL ||
+      `${env.CORS_ORIGINS[0]?.replace(/\/+$/, '') || 'http://localhost:5173'}/admin/meta-ads`;
+    const sep = redirectBase.includes('?') ? '&' : '?';
+    res.redirect(`${redirectBase}${sep}googleAds=connected`);
+  }));
+
+  router.get('/meta-ads/oauth/callback', asyncHandler(async (req, res) => {
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    if (!code || !state) {
+      res.status(400).json({ error: 'Missing Meta Ads OAuth code or state' });
+      return;
+    }
+    const result = await service.handleMetaAdsOAuthCallback(code, state);
+    if (req.accepts('json') && !req.accepts('html')) {
+      sendSuccess(res, result);
+      return;
+    }
+    const redirectBase =
+      `${env.CORS_ORIGINS[0]?.replace(/\/+$/, '') || 'http://localhost:5173'}/admin/meta-ads`;
+    const sep = redirectBase.includes('?') ? '&' : '?';
+    res.redirect(`${redirectBase}${sep}metaAds=connected`);
   }));
 
   router.use(
@@ -131,6 +171,28 @@ export function createMetaAdsRouter(options: CreateIntegrationsRouterOptions = {
   router.put('/', asyncHandler(async (req, res) => {
     const dto = upsertMetaAdsDtoSchema.parse(req.body);
     sendSuccess(res, await service.upsertMetaAds(dto, getActor(req)));
+  }));
+  router.post('/connect-meta', asyncHandler(async (req, res) => {
+    const dto = connectMetaAdsDtoSchema.parse(req.body);
+    sendSuccess(res, await service.connectMetaAdsAccount(dto, getActor(req)));
+  }));
+  router.get('/meta/oauth/url', asyncHandler(async (req, res) => {
+    sendSuccess(res, await service.getMetaAdsMarketingOAuthUrl(getActor(req)));
+  }));
+  router.get('/google/oauth/url', asyncHandler(async (req, res) => {
+    sendSuccess(res, await service.getGoogleAdsOAuthUrl(getActor(req)));
+  }));
+  router.post('/sync', asyncHandler(async (req, res) => {
+    sendSuccess(res, await service.syncAdsCampaigns(getActor(req)));
+  }));
+  router.patch('/campaigns/:campaignId', asyncHandler(async (req, res) => {
+    const campaignId = z.string().trim().min(1).max(128).parse(req.params.campaignId);
+    const dto = updateAdCampaignDtoSchema.parse(req.body);
+    sendSuccess(res, await service.updateAdCampaign(campaignId, dto, getActor(req)));
+  }));
+  router.post('/conversions', asyncHandler(async (req, res) => {
+    const dto = sendMetaConversionEventDtoSchema.parse(req.body);
+    sendSuccess(res, await service.sendMetaConversionEvent(dto, getActor(req)));
   }));
 
   return router;

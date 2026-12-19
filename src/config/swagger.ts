@@ -467,17 +467,61 @@ export function buildOpenApiSpec(env: Pick<AppEnv, 'PORT' | 'API_PREFIX'>) {
         post: {
           tags: ['Contacts', 'Integrations'],
           security: [{ apiKeyAuth: [] }],
-          summary: 'Manual push sync of contacts (name & phone) from external software',
+          summary: 'Unified external software push sync for contacts, appointments, memberships, and payments',
           description:
-            'Receives up to 500 contacts per request, normalizes phone numbers, creates new contacts with Consent_Pending, or updates existing contact names within the API key tenant.',
+            'Receives 1–500 contacts per request. Only name and phone are required; all other contact fields and nested arrays (appointments, memberships, payments) are optional. Performs tenant-scoped upserts using normalized phone (Contact) and externalId (nested records) without granting WhatsApp consent.',
           requestBody: {
             required: true,
             content: {
               'application/json': {
                 example: {
                   contacts: [
-                    { name: 'Rahul Sharma', phone: '+919876543210' },
-                    { name: 'Amit Verma', phone: '+919812345678' },
+                    {
+                      name: 'Rahul Sharma',
+                      phone: '+919876543210',
+                      email: 'rahul@example.com',
+                      organization: 'ABC Clinic',
+                      label: 'Patient',
+                      source: 'Clinic Software',
+                      externalId: 'PAT-1001',
+                      dateOfBirth: '1995-05-12',
+                      description: 'Regular patient',
+                      preferredLanguage: 'en',
+                      timezone: 'Asia/Kolkata',
+                      address: 'Indore, Madhya Pradesh',
+                      appointments: [
+                        {
+                          externalId: 'APT-501',
+                          bookingId: 'BK-501',
+                          serviceName: 'Dental Checkup',
+                          appointmentDate: '2026-12-22',
+                          appointmentTime: '10:30',
+                          staffName: 'Dr. Sharma',
+                          location: 'Branch A',
+                          status: 'CONFIRMED',
+                        },
+                      ],
+                      memberships: [
+                        {
+                          externalId: 'MEM-101',
+                          planName: 'Premium',
+                          startDate: '2026-12-01',
+                          expiryDate: '2027-12-01',
+                          status: 'ACTIVE',
+                        },
+                      ],
+                      payments: [
+                        {
+                          externalId: 'PAY-201',
+                          invoiceNo: 'INV-1001',
+                          amount: 2500,
+                          currency: 'INR',
+                          dueDate: '2026-12-25',
+                          paymentLink: 'https://example.com/pay/1001',
+                          status: 'PENDING',
+                        },
+                      ],
+                    },
                   ],
                 },
               },

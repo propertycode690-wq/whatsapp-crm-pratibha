@@ -1,8 +1,8 @@
-# External Contacts Push API — Client Integration Guide
+# Unified External Software Integration API — Client Guide
 
 ## Overview
 
-This API allows your external software to manually push customer contacts (`name` and `phone`) into your WhatsApp CRM workspace. Contacts are saved directly to your tenant's **Contacts** directory without creating Leads or triggering automated WhatsApp messages.
+This single unified API allows any external software (clinics, hospitals, schools, gyms, salons, ERPs) to push contacts—along with optional appointments, memberships, and payment invoices—into your WhatsApp CRM workspace. Contacts are saved directly to your tenant's **Contacts** directory with `Consent_Pending` without creating Leads or triggering automated WhatsApp messages.
 
 ---
 
@@ -10,86 +10,148 @@ This API allows your external software to manually push customer contacts (`name
 
 - **Method:** `POST`
 - **URL:** `<BASE_URL>/api/v1/external/contacts`
-  - Example (Local): `http://localhost:4000/api/v1/external/contacts`
-  - Example (Production): `https://<your-crm-domain>/api/v1/external/contacts`
 - **Interactive OpenAPI Docs:** `<BASE_URL>/api/docs`
 
 ---
 
-## Authentication
-
-This endpoint uses a **Workspace API Key** (`wcrm_live_...`) generated from your WhatsApp CRM dashboard:
-
-1. Log in as a **Customer Admin** (or **Super Admin** for the target workspace).
-2. Navigate to **External Software Integrations**.
-3. Click **Generate New Key** (or use an existing active key) and copy the `wcrm_live_...` secret immediately.
-4. Pass the key in the `X-API-Key` HTTP header on every request.
-
-> **Security Note:** Your API key is permanently bound to your CRM workspace/tenant. Keep it secret on your server/backend—never expose it in public browser code. You can revoke and rotate keys at any time from the dashboard.
-
----
-
-## Required Headers
+## Authentication & Headers
 
 | Header | Required | Value |
 | :--- | :--- | :--- |
 | `Content-Type` | Yes | `application/json` |
 | `X-API-Key` | Yes | `wcrm_live_<your_api_key>` |
 
+Your API key is bound to your CRM workspace (`customerId`). Never expose it in public browser code or pass `customerId` in the request body.
+
 ---
 
 ## Request Format
 
-### Constraints
-- **Maximum batch size:** **500** contacts per request (minimum 1).
-- **Allowed fields per contact:** Only `name` and `phone` are accepted. Any extra fields (such as `email`, `company`, `customerId`, etc.) on the envelope or contact object will be rejected.
-- **Phone number format:** Include the country code in E.164 format (e.g., `+919876543210` or `919876543210`). Numbers must contain **7 to 15 digits** (spaces, hyphens, and parentheses are stripped during normalization). **Local numbers without a country code are not auto-prefixed**—always send the full country code.
+- **Batch size:** 1 to 500 contacts per request.
+- **Required fields per contact:** `name`, `phone` only.
+- **All other fields & nested arrays (`appointments`, `memberships`, `payments`) are optional.**
+- **Phone format:** E.164 with country code (7–15 digits, e.g. `+919876543210`).
 
-### Example Request Body
+### Contact Fields
+
+| Field | Required | Type | Notes |
+| :--- | :--- | :--- | :--- |
+| `name` | Yes | string (1–191) | Full name |
+| `phone` | Yes | string (6–32) | Normalized to E.164; tenant-scoped match key |
+| `email` | No | email string | Contact email |
+| `organization` | No | string (1–191) | Stored in `Contact.companyName` |
+| `label` | No | string (1–64) | Generic tag (e.g. `Patient`, `Student`, `VIP`) |
+| `source` | No | string (1–64) | Source software name |
+| `externalId` | No | string (1–128) | External system contact ID |
+| `dateOfBirth` | No | `YYYY-MM-DD` | Valid ISO date |
+| `description` | No | string (<= 2000) | Generic notes/description |
+| `preferredLanguage` | No | string (2–16) | e.g. `en`, `hi` |
+| `timezone` | No | string (2–64) | e.g. `Asia/Kolkata` |
+| `address` | No | string (<= 512) | Freeform address |
+
+### Nested `appointments[]` (Optional)
+
+| Field | Required | Type / Enum |
+| :--- | :--- | :--- |
+| `externalId` | Yes | string (1–128), tenant-scoped upsert key |
+| `bookingId` | No | string (1–128) |
+| `serviceName` | Yes | string (1–128) |
+| `appointmentDate` | Yes | `YYYY-MM-DD` |
+| `appointmentTime` | Yes | `HH:MM` (24-hour) |
+| `staffName` | No | string (1–191) |
+| `location` | No | string (1–191) |
+| `status` | No | `SCHEDULED`, `CONFIRMED`, `COMPLETED`, `MISSED`, `NO_SHOW`, `RESCHEDULED`, `CANCELLED` |
+
+### Nested `memberships[]` (Optional)
+
+| Field | Required | Type / Enum |
+| :--- | :--- | :--- |
+| `externalId` | Yes | string (1–128), tenant-scoped upsert key |
+| `planName` | Yes | string (1–191) |
+| `startDate` | No | `YYYY-MM-DD` |
+| `expiryDate` | No | `YYYY-MM-DD` |
+| `status` | No | `ACTIVE`, `EXPIRED`, `CANCELLED`, `PENDING` |
+
+### Nested `payments[]` (Optional)
+
+| Field | Required | Type / Enum |
+| :--- | :--- | :--- |
+| `externalId` | Yes | string (1–128), tenant-scoped upsert key |
+| `invoiceNo` | No | string (1–64); defaults to `externalId` |
+| `amount` | Yes | non-negative number |
+| `currency` | No | string (3–16), default `INR` |
+| `dueDate` | Yes | `YYYY-MM-DD` |
+| `paymentLink` | No | `http://` or `https://` URL |
+| `status` | No | `PENDING`, `PAID`, `PARTIALLY_PAID`, `OVERDUE` |
+
+### Full Example Request
 
 ```json
 {
   "contacts": [
     {
       "name": "Rahul Sharma",
-      "phone": "+919876543210"
-    },
-    {
-      "name": "Amit Verma",
-      "phone": "+919812345678"
+      "phone": "+919876543210",
+      "email": "rahul@example.com",
+      "organization": "ABC Clinic",
+      "label": "Patient",
+      "source": "Clinic Software",
+      "externalId": "PAT-1001",
+      "dateOfBirth": "1995-05-12",
+      "description": "Regular patient",
+      "preferredLanguage": "en",
+      "timezone": "Asia/Kolkata",
+      "address": "Indore, Madhya Pradesh",
+      "appointments": [
+        {
+          "externalId": "APT-501",
+          "bookingId": "BK-501",
+          "serviceName": "Dental Checkup",
+          "appointmentDate": "2026-12-22",
+          "appointmentTime": "10:30",
+          "staffName": "Dr. Sharma",
+          "location": "Branch A",
+          "status": "CONFIRMED"
+        }
+      ],
+      "memberships": [
+        {
+          "externalId": "MEM-101",
+          "planName": "Premium",
+          "startDate": "2026-12-01",
+          "expiryDate": "2027-12-01",
+          "status": "ACTIVE"
+        }
+      ],
+      "payments": [
+        {
+          "externalId": "PAY-201",
+          "invoiceNo": "INV-1001",
+          "amount": 2500,
+          "currency": "INR",
+          "dueDate": "2026-12-25",
+          "paymentLink": "https://example.com/pay/1001",
+          "status": "PENDING"
+        }
+      ]
     }
   ]
 }
 ```
 
-### Example `curl` Request
+---
 
-```bash
-curl -X POST "https://<your-crm-domain>/api/v1/external/contacts" \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: wcrm_live_your_api_key_here" \
-  -d '{
-    "contacts": [
-      { "name": "Rahul Sharma", "phone": "+919876543210" },
-      { "name": "Amit Verma", "phone": "+919812345678" }
-    ]
-  }'
-```
+## Upsert & Idempotency Behavior
+
+- **Contacts:** Matched within your tenant by normalized `phone`. Existing contacts update only explicitly provided fields; omitted fields, `consentStatus`, `leadId`, and `assignedTo` are preserved.
+- **Nested Records:** Upserted within your tenant by `externalId` (`(customerId, externalAppointmentId)` for appointments, `(customerId, externalId)` for memberships, `(customerId, externalId | invoiceNumber)` for payments).
+- **Non-Destructive:** Omitting or sending empty `appointments`, `memberships`, or `payments` arrays never deletes existing records.
 
 ---
 
-## Contact Processing Behavior
+## Responses
 
-- **Tenant Isolation:** Your CRM workspace is identified exclusively from `X-API-Key`.
-- **New Contacts:** Created with `consentStatus = "Consent_Pending"`, `channel = "WhatsApp"`, and `source = "External Software API"`.
-- **Duplicate / Existing Contacts:** If the normalized phone number already exists in your workspace, the existing contact's `name` is updated. All other existing fields (such as `consentStatus`, `assignedTo`, `leadId`, `email`, `label`) are preserved.
-- **Partial Success:** Invalid contact rows do not block valid contacts in the same batch. Each invalid row is reported in `errors`.
-
----
-
-## Response Examples
-
-### Success Response (`201 Created` or `200 OK`)
+### Success (`201 Created` or `200 OK`)
 
 ```json
 {
@@ -97,81 +159,21 @@ curl -X POST "https://<your-crm-domain>/api/v1/external/contacts" \
   "data": {
     "success": true,
     "syncLogId": "550e8400-e29b-41d4-a716-446655440000",
-    "totalReceived": 2,
+    "totalReceived": 1,
     "created": 1,
-    "updated": 1,
+    "updated": 0,
     "failed": 0,
+    "nestedSummary": {
+      "appointmentsUpserted": 1,
+      "membershipsUpserted": 1,
+      "paymentsUpserted": 1
+    },
     "errors": []
   }
 }
 ```
 
-### Partial Success Response (`200 OK`)
-
-```json
-{
-  "success": true,
-  "data": {
-    "success": true,
-    "syncLogId": "550e8400-e29b-41d4-a716-446655440001",
-    "totalReceived": 2,
-    "created": 1,
-    "updated": 0,
-    "failed": 1,
-    "errors": [
-      {
-        "index": 1,
-        "name": "Invalid User",
-        "phone": "123",
-        "error": "phone is too short"
-      }
-    ]
-  }
-}
-```
-
 ### Error Responses
-
-#### `401 Unauthorized` (Missing, invalid, or revoked API key)
-```json
-{
-  "success": false,
-  "error": {
-    "code": "UNAUTHORIZED",
-    "message": "Invalid or revoked API key"
-  }
-}
-```
-
-#### `400 Bad Request` (Empty array, > 500 contacts, or malformed envelope)
-```json
-{
-  "success": false,
-  "error": {
-    "code": "VALIDATION_ERROR",
-    "message": "Request validation failed"
-  }
-}
-```
-
-#### `429 Too Many Requests` (Rate limit: 60 requests / minute per workspace)
-```json
-{
-  "success": false,
-  "error": {
-    "code": "RATE_LIMIT_EXCEEDED",
-    "message": "Too many requests; please try again later."
-  }
-}
-```
-
----
-
-## Integration Steps for Your Developer
-
-1. Store your `wcrm_live_...` API key in your software's secure environment/configuration.
-2. Add a manual **"Sync to WhatsApp CRM"** button or export trigger in your software.
-3. Collect selected contacts, format each phone number with its country code (`+<country_code><number>`), and chunk into batches of at most **500** contacts.
-4. Send `POST /api/v1/external/contacts` with `X-API-Key` and `Content-Type: application/json`.
-5. Check `data.failed` and `data.errors` in the response to surface any invalid rows to your operator.
-6. Verify synced contacts in the **Contacts** section of WhatsApp CRM and sync history in **External Software Integrations**.
+- `400 Bad Request`: Invalid envelope (empty `contacts`, > 500 items, extra envelope keys).
+- `401 Unauthorized`: Missing, invalid, or revoked `X-API-Key`.
+- `429 Too Many Requests`: Exceeded 60 requests/minute per workspace.

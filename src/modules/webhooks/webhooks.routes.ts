@@ -36,6 +36,7 @@ export function createWebhooksRouter(options: CreateWebhooksRouterOptions = {}):
   const router = Router();
   router.get('/meta', webhookVerifyLimiter, controller.verifyMeta);
   router.post('/meta', webhookPostLimiter, asyncHandler(controller.receiveMeta));
+  router.post('/telegram/:channelAccountId', webhookPostLimiter, asyncHandler(controller.receiveTelegram));
 
   return router;
 }

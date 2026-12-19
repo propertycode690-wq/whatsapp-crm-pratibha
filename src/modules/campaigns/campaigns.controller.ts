@@ -4,8 +4,10 @@ import { sendSuccess } from '../../common/responses/apiResponse';
 import {
   campaignIdParamsSchema,
   createCampaignDtoSchema,
+  estimateCampaignCostDtoSchema,
   importAudienceCsvDtoSchema,
   listCampaignsQuerySchema,
+  testSendCampaignDtoSchema,
   updateCampaignDtoSchema,
 } from './campaigns.dto';
 import type { CampaignActorContext, CampaignsService } from './campaigns.service';
@@ -29,6 +31,27 @@ export class CampaignsController {
     const query = listCampaignsQuerySchema.parse(req.query);
     const result = await this.campaignsService.list(query, actor);
     sendSuccess(res, result.items, 200, result.meta);
+  };
+
+  getById = async (req: Request, res: Response): Promise<void> => {
+    const actor = getCampaignActor(req);
+    const { id } = campaignIdParamsSchema.parse(req.params);
+    const campaign = await this.campaignsService.getById(id, actor);
+    sendSuccess(res, campaign);
+  };
+
+  estimate = async (req: Request, res: Response): Promise<void> => {
+    const actor = getCampaignActor(req);
+    const dto = estimateCampaignCostDtoSchema.parse(req.body);
+    const estimate = await this.campaignsService.estimateCost(dto, actor);
+    sendSuccess(res, estimate);
+  };
+
+  testSend = async (req: Request, res: Response): Promise<void> => {
+    const actor = getCampaignActor(req);
+    const dto = testSendCampaignDtoSchema.parse(req.body);
+    const result = await this.campaignsService.testSend(dto, actor);
+    sendSuccess(res, result);
   };
 
   create = async (req: Request, res: Response): Promise<void> => {

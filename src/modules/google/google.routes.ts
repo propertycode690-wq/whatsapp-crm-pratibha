@@ -14,6 +14,7 @@ import {
   googlePlacesSearchDtoSchema,
   importBusinessesDtoSchema,
   listExtractedBusinessesQuerySchema,
+  updateBusinessStatusDtoSchema,
   upsertGoogleBusinessDtoSchema,
 } from './google.service';
 
@@ -57,6 +58,9 @@ export function createGooglePlacesRouter(options: CreateGoogleRouterOptions = {}
     enforceTenantScope()
   );
 
+  router.get('/quota', asyncHandler(async (req, res) => {
+    sendSuccess(res, await service.getQuotaSummary(req.tenantCustomerId ?? null));
+  }));
   router.get('/searches', asyncHandler(async (req, res) => {
     sendSuccess(res, await service.listSearches(req.tenantCustomerId ?? null));
   }));
@@ -76,6 +80,15 @@ export function createGooglePlacesRouter(options: CreateGoogleRouterOptions = {}
   router.get('/businesses', asyncHandler(async (req, res) => {
     const query = listExtractedBusinessesQuerySchema.parse(req.query);
     sendSuccess(res, await service.listBusinesses(req.tenantCustomerId ?? null, query));
+  }));
+  router.get('/businesses/:id/details', asyncHandler(async (req, res) => {
+    const { id } = searchIdParamsSchema.parse(req.params);
+    sendSuccess(res, await service.getBusinessLiveDetails(req.tenantCustomerId ?? null, id));
+  }));
+  router.patch('/businesses/:id', asyncHandler(async (req, res) => {
+    const { id } = searchIdParamsSchema.parse(req.params);
+    const dto = updateBusinessStatusDtoSchema.parse(req.body);
+    sendSuccess(res, await service.updateBusinessStatus(req.tenantCustomerId ?? null, id, dto));
   }));
   router.delete('/businesses', asyncHandler(async (req, res) => {
     const dto = deleteExtractedBusinessesDtoSchema.parse(req.body);

@@ -1,5 +1,6 @@
 import { Router } from 'express';
-import { DASHBOARD_TIERS } from '../../common/constants/roles';
+import { ACTIVE_ROLES, DASHBOARD_TIERS } from '../../common/constants/roles';
+import { TemplatesService } from '../templates/templates.service';
 import { asyncHandler } from '../../common/utils/asyncHandler';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
@@ -17,7 +18,16 @@ export interface CreateChannelsRouterOptions {
 
 export function createChannelsRouter(options: CreateChannelsRouterOptions = {}): Router {
   const env = options.env ?? getEnv();
-  const channelsService = options.channelsService ?? new ChannelsService(getPrismaClient, env);
+  const templatesService = new TemplatesService(getPrismaClient, env);
+  const channelsService =
+    options.channelsService ??
+    new ChannelsService(getPrismaClient, env, undefined, (customerId, actor) =>
+      templatesService.syncFromMeta({
+        userId: actor.userId,
+        role: ACTIVE_ROLES.CUSTOMER_ADMIN,
+        tenantCustomerId: customerId,
+      })
+    );
   const controller = new ChannelsController(channelsService);
   const authenticate = createAuthenticateJwt(env);
 
@@ -57,6 +67,20 @@ export function createChannelsRouter(options: CreateChannelsRouterOptions = {}):
     channelConnectLimiter,
     asyncHandler(controller.disconnectWhatsApp)
   );
+
+  router.post(
+    '/telegram/connect',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    channelConnectLimiter,
+    asyncHandler(controller.connectTelegram)
+  );
+  router.post(
+    '/telegram/disconnect',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    channelConnectLimiter,
+    asyncHandler(controller.disconnectTelegram)
+  );
+  router.get('/telegram/subscribers', asyncHandler(controller.listTelegramSubscribers));
 
   return router;
 }

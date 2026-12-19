@@ -10,6 +10,7 @@ import { AiAgentService } from './modules/ai-agent/aiAgent.service';
 import { AppointmentsService } from './modules/appointments/appointments.service';
 import { AutomationsService } from './modules/automations/automations.service';
 import { CampaignsService } from './modules/campaigns/campaigns.service';
+import { TelegramDispatchService } from './modules/campaigns/telegramDispatch.service';
 import { GoogleService } from './modules/google/google.service';
 import { IngestService, normalizePhoneE164 } from './modules/ingest/ingest.service';
 import { IntegrationsService } from './modules/integrations/integrations.service';
@@ -43,7 +44,10 @@ const aiAgentService = new AiAgentService(
   whatsappDispatch
 );
 const automationsService = new AutomationsService(getPrismaClient, whatsappDispatch);
-const campaignsService = new CampaignsService(getPrismaClient, whatsappDispatch);
+const telegramDispatch = new TelegramDispatchService(getPrismaClient, env);
+const campaignsService = new CampaignsService(getPrismaClient, whatsappDispatch, {
+  telegramDispatch,
+});
 const appointmentsService = new AppointmentsService(getPrismaClient, automationsService);
 const paymentsService = new PaymentsService(getPrismaClient, automationsService);
 const integrationsService = new IntegrationsService(

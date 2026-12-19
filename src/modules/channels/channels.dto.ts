@@ -33,6 +33,20 @@ export const disconnectWhatsAppDtoSchema = z
   })
   .strict();
 
+export const connectTelegramDtoSchema = z
+  .object({
+    botToken: z.string().trim().min(20).max(256),
+  })
+  .strict();
+
+export const disconnectTelegramDtoSchema = z
+  .object({
+    channelAccountId: z.string().uuid().optional(),
+  })
+  .strict();
+
 export type ConnectWhatsAppDto = z.infer<typeof connectWhatsAppDtoSchema>;
 export type EmbeddedSignupWhatsAppDto = z.infer<typeof embeddedSignupWhatsAppDtoSchema>;
 export type DisconnectWhatsAppDto = z.infer<typeof disconnectWhatsAppDtoSchema>;
+export type ConnectTelegramDto = z.infer<typeof connectTelegramDtoSchema>;
+export type DisconnectTelegramDto = z.infer<typeof disconnectTelegramDtoSchema>;

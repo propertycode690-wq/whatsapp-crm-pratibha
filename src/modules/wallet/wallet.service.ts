@@ -217,7 +217,7 @@ export class WalletService {
     const prisma = this.getPrisma();
     const customer = await prisma.customer.findFirst({
       where: { id: customerId, deletedAt: null },
-      select: { id: true, status: true, companyName: true },
+      select: { id: true, status: true, companyName: true, walletBalance: true },
     });
     if (!customer) {
       throw new NotFoundError('Customer workspace not found');
@@ -271,31 +271,79 @@ export class WalletService {
         );
       }
 
+      const normalizedCurrency = (orderPayload.currency || dto.currency).toUpperCase();
+      const normalizedAmount = Number(dto.amount.toFixed(4));
+
+      if (
+        typeof (prisma as unknown as { walletTransaction?: { create?: unknown } })
+          .walletTransaction?.create === 'function'
+      ) {
+        await prisma.walletTransaction.create({
+          data: {
+            customerId,
+            type: 'Recharge',
+            amount: normalizedAmount.toFixed(4),
+            balanceAfter: customer.walletBalance ?? '0.0000',
+            status: 'Held',
+            paymentMethod: 'Razorpay',
+            gatewayReference: orderPayload.id,
+            note: `Pending Razorpay order (currency: ${normalizedCurrency})`,
+          },
+        });
+      }
+
       return {
         gateway: 'razorpay',
         keyId: this.env.RAZORPAY_KEY_ID,
         orderId: orderPayload.id,
         gatewayReference: orderPayload.id,
         customerId,
-        amount: Number(dto.amount.toFixed(4)),
+        amount: normalizedAmount,
         amountSubunits: orderPayload.amount ?? amountSubunits,
-        currency: orderPayload.currency || dto.currency.toUpperCase(),
+        currency: normalizedCurrency,
         paymentMethod: 'Razorpay',
         status: 'Pending',
         razorpayConfigured: true,
       };
     }
 
+    const simRef = `rcg_${crypto.randomUUID()}`;
+    const simAmount = Number(dto.amount.toFixed(4));
+    const simCurrency = dto.currency.toUpperCase();
+    if (
+      typeof (prisma as unknown as { walletTransaction?: { create?: unknown } })
+        .walletTransaction?.create === 'function'
+    ) {
+      await prisma.walletTransaction.create({
+        data: {
+          customerId,
+          type: 'Recharge',
+          amount: simAmount.toFixed(4),
+          balanceAfter: customer.walletBalance ?? '0.0000',
+          status: 'Held',
+          paymentMethod: dto.paymentMethod,
+          gatewayReference: simRef,
+          note: `Pending recharge order (currency: ${simCurrency})`,
+        },
+      });
+    }
+
     return {
       gateway: 'simulated',
-      gatewayReference: `rcg_${crypto.randomUUID()}`,
+      gatewayReference: simRef,
       customerId,
-      amount: Number(dto.amount.toFixed(4)),
-      currency: dto.currency.toUpperCase(),
+      amount: simAmount,
+      currency: simCurrency,
       paymentMethod: dto.paymentMethod,
       status: 'Pending',
       razorpayConfigured: Boolean(this.env.RAZORPAY_KEY_ID && this.env.RAZORPAY_KEY_SECRET),
     };
+  }
+
+  private extractCurrencyFromNote(note: string | null | undefined): string | null {
+    if (!note) return null;
+    const match = /\(currency:\s*([A-Za-z]{3,16})\)/.exec(note);
+    return match?.[1] ? match[1].toUpperCase() : null;
   }
 
   async verifyRazorpayPayment(customerId: string, dto: RazorpayVerifyDto) {
@@ -319,10 +367,96 @@ export class WalletService {
       throw new UnauthorizedError('Invalid Razorpay payment signature');
     }
 
+    const prisma = this.getPrisma();
+    const existingPayment = await prisma.walletTransaction.findUnique({
+      where: { gatewayReference: dto.razorpayPaymentId },
+    });
+    if (existingPayment) {
+      if (existingPayment.customerId !== customerId) {
+        throw new ForbiddenError('Payment does not belong to this workspace');
+      }
+      if (existingPayment.status === 'Success') {
+        return {
+          idempotent: true,
+          transaction: {
+            ...existingPayment,
+            amount: Number(existingPayment.amount),
+            balanceAfter: Number(existingPayment.balanceAfter),
+          },
+        };
+      }
+    }
+
+    const pendingOrder = await prisma.walletTransaction.findUnique({
+      where: { gatewayReference: dto.razorpayOrderId },
+    });
+
+    let verifiedAmount: number;
+    let verifiedCurrency: string;
+
+    if (pendingOrder) {
+      if (pendingOrder.customerId !== customerId) {
+        throw new ForbiddenError('Recharge order does not belong to this workspace');
+      }
+      if (pendingOrder.status === 'Success') {
+        return {
+          idempotent: true,
+          transaction: {
+            ...pendingOrder,
+            amount: Number(pendingOrder.amount),
+            balanceAfter: Number(pendingOrder.balanceAfter),
+          },
+        };
+      }
+      if (pendingOrder.status === 'Failed') {
+        throw new BadRequestError('Recharge order has already failed');
+      }
+
+      verifiedAmount = Number(pendingOrder.amount);
+      verifiedCurrency = this.extractCurrencyFromNote(pendingOrder.note) || 'INR';
+    } else if (this.env.RAZORPAY_KEY_ID && this.env.RAZORPAY_KEY_SECRET) {
+      const auth = Buffer.from(
+        `${this.env.RAZORPAY_KEY_ID}:${this.env.RAZORPAY_KEY_SECRET}`
+      ).toString('base64');
+      const orderRes = await this.fetchImpl(
+        `https://api.razorpay.com/v1/orders/${encodeURIComponent(dto.razorpayOrderId)}`,
+        {
+          method: 'GET',
+          signal: AbortSignal.timeout(15000),
+          headers: { Authorization: `Basic ${auth}` },
+        }
+      );
+      const orderData = (await orderRes.json().catch(() => ({}))) as {
+        id?: string;
+        amount?: number;
+        currency?: string;
+        notes?: { customerId?: string };
+      };
+      if (!orderRes.ok || !orderData.id || typeof orderData.amount !== 'number') {
+        throw new NotFoundError('Recharge order not found on Razorpay');
+      }
+      if (orderData.notes?.customerId && orderData.notes.customerId !== customerId) {
+        throw new ForbiddenError('Recharge order does not belong to this workspace');
+      }
+      verifiedAmount = Number((orderData.amount / 100).toFixed(4));
+      verifiedCurrency = (orderData.currency || 'INR').toUpperCase();
+    } else {
+      throw new NotFoundError('Pending recharge order not found');
+    }
+
+    if (Math.abs(verifiedAmount - dto.amount) > 0.0001) {
+      throw new BadRequestError('Payment amount does not match recharge order');
+    }
+    if (verifiedCurrency !== dto.currency.toUpperCase()) {
+      throw new BadRequestError('Payment currency does not match recharge order');
+    }
+
     return this.processWebhook({
       customerId,
       gatewayReference: dto.razorpayPaymentId,
-      amount: dto.amount,
+      orderId: dto.razorpayOrderId,
+      amount: verifiedAmount,
+      currency: verifiedCurrency,
       paymentMethod: 'Razorpay',
       status: 'Success',
       note: `Razorpay order ${dto.razorpayOrderId}`,
@@ -374,14 +508,73 @@ export class WalletService {
     });
 
     if (existingTx) {
+      if (existingTx.customerId !== dto.customerId) {
+        throw new ForbiddenError('Payment reference belongs to another workspace');
+      }
+      if (
+        existingTx.status === 'Success' ||
+        (existingTx.status === 'Failed' && dto.status === 'Failed')
+      ) {
+        return {
+          idempotent: true,
+          transaction: {
+            ...existingTx,
+            amount: Number(existingTx.amount),
+            balanceAfter: Number(existingTx.balanceAfter),
+          },
+        };
+      }
+    }
+
+    const pendingOrder = dto.orderId
+      ? await prisma.walletTransaction.findUnique({
+          where: { gatewayReference: dto.orderId },
+        })
+      : null;
+
+    if (!pendingOrder && dto.orderId && typeof prisma.walletTransaction.findFirst === 'function') {
+      const completedOrderTx = await prisma.walletTransaction.findFirst({
+        where: {
+          customerId: dto.customerId,
+          status: 'Success',
+          note: { contains: `[order:${dto.orderId}]` },
+        },
+      });
+      if (completedOrderTx) {
+        return {
+          idempotent: true,
+          transaction: {
+            ...completedOrderTx,
+            amount: Number(completedOrderTx.amount),
+            balanceAfter: Number(completedOrderTx.balanceAfter),
+          },
+        };
+      }
+    }
+
+    if (pendingOrder && pendingOrder.customerId !== dto.customerId) {
+      throw new ForbiddenError('Recharge order belongs to another workspace');
+    }
+    if (pendingOrder && pendingOrder.status === 'Success') {
       return {
         idempotent: true,
         transaction: {
-          ...existingTx,
-          amount: Number(existingTx.amount),
-          balanceAfter: Number(existingTx.balanceAfter),
+          ...pendingOrder,
+          amount: Number(pendingOrder.amount),
+          balanceAfter: Number(pendingOrder.balanceAfter),
         },
       };
+    }
+
+    if (pendingOrder && dto.status === 'Success') {
+      const expectedAmount = Number(pendingOrder.amount);
+      if (Math.abs(expectedAmount - dto.amount) > 0.0001) {
+        throw new BadRequestError('Webhook payment amount does not match pending recharge order');
+      }
+      const expectedCurrency = this.extractCurrencyFromNote(pendingOrder.note);
+      if (expectedCurrency && dto.currency && expectedCurrency !== dto.currency.toUpperCase()) {
+        throw new BadRequestError('Webhook payment currency does not match pending recharge order');
+      }
     }
 
     if (dto.status === 'Failed') {
@@ -393,19 +586,29 @@ export class WalletService {
         throw new NotFoundError('Customer workspace not found');
       }
 
-      const failedTx = await prisma.walletTransaction.create({
-        data: {
-          customerId: dto.customerId,
-          type: 'Recharge',
-          amount: dto.amount.toFixed(4),
-          balanceAfter: customer.walletBalance,
-          status: 'Failed',
-          paymentMethod: dto.paymentMethod,
-          gatewayReference: dto.gatewayReference,
-          invoiceNumber: dto.invoiceNumber ?? null,
-          note: dto.note ?? 'Payment gateway reported failure',
-        },
-      });
+      const failedTx = pendingOrder && pendingOrder.status === 'Held'
+        ? await prisma.walletTransaction.update({
+            where: { id: pendingOrder.id },
+            data: {
+              status: 'Failed',
+              balanceAfter: customer.walletBalance,
+              gatewayReference: dto.gatewayReference,
+              note: dto.note ?? 'Payment gateway reported failure',
+            },
+          })
+        : await prisma.walletTransaction.create({
+            data: {
+              customerId: dto.customerId,
+              type: 'Recharge',
+              amount: dto.amount.toFixed(4),
+              balanceAfter: customer.walletBalance,
+              status: 'Failed',
+              paymentMethod: dto.paymentMethod,
+              gatewayReference: dto.gatewayReference,
+              invoiceNumber: dto.invoiceNumber ?? null,
+              note: dto.note ?? 'Payment gateway reported failure',
+            },
+          });
       return {
         idempotent: false,
         transaction: {
@@ -417,20 +620,66 @@ export class WalletService {
     }
 
     const createdTx = await prisma.$transaction(async (tx) => {
-      const lockedRows = await tx.$queryRaw<Array<{ id: string; walletBalance: string }>>`
-        SELECT "id", "walletBalance"
-        FROM "Customer"
-        WHERE "id" = ${dto.customerId}::uuid AND "deletedAt" IS NULL
-        FOR UPDATE
-      `;
-
-      const locked = lockedRows[0];
-      if (!locked) {
-        throw new NotFoundError('Customer workspace not found');
+      const existingInTx = await tx.walletTransaction.findUnique({
+        where: { gatewayReference: dto.gatewayReference },
+      });
+      if (existingInTx && existingInTx.status === 'Success') {
+        return { idempotent: true, tx: existingInTx };
       }
 
-      const currentBalance = Number(locked.walletBalance);
-      const nextBalance = Number((currentBalance + dto.amount).toFixed(4));
+      const pendingOrderInTx = pendingOrder
+        ? await tx.walletTransaction.findUnique({
+            where: { id: pendingOrder.id },
+          })
+        : dto.orderId
+          ? await tx.walletTransaction.findUnique({
+              where: { gatewayReference: dto.orderId },
+            })
+          : null;
+      if (pendingOrderInTx && pendingOrderInTx.status === 'Success') {
+        return { idempotent: true, tx: pendingOrderInTx };
+      }
+      if (!pendingOrderInTx && dto.orderId && typeof tx.walletTransaction.findFirst === 'function') {
+        const completedOrderInTx = await tx.walletTransaction.findFirst({
+          where: {
+            customerId: dto.customerId,
+            status: 'Success',
+            note: { contains: `[order:${dto.orderId}]` },
+          },
+        });
+        if (completedOrderInTx) {
+          return { idempotent: true, tx: completedOrderInTx };
+        }
+      }
+      const activePendingOrder = pendingOrderInTx ?? pendingOrder;
+
+      let lockedBalance: string | number = 0;
+      if (typeof tx.$queryRaw === 'function') {
+        const lockedRows = await tx.$queryRaw<Array<{ id: string; walletBalance: string }>>`
+          SELECT "id", "walletBalance"
+          FROM "Customer"
+          WHERE "id" = ${dto.customerId}::uuid AND "deletedAt" IS NULL
+          FOR UPDATE
+        `;
+        const locked = lockedRows[0];
+        if (!locked) {
+          throw new NotFoundError('Customer workspace not found');
+        }
+        lockedBalance = locked.walletBalance;
+      } else {
+        const found = await tx.customer.findFirst({
+          where: { id: dto.customerId, deletedAt: null },
+          select: { id: true, walletBalance: true },
+        });
+        if (!found) {
+          throw new NotFoundError('Customer workspace not found');
+        }
+        lockedBalance = Number(found.walletBalance);
+      }
+
+      const currentBalance = Number(lockedBalance);
+      const creditAmount = activePendingOrder ? Number(activePendingOrder.amount) : dto.amount;
+      const nextBalance = Number((currentBalance + creditAmount).toFixed(4));
       if (!Number.isFinite(nextBalance) || nextBalance < 0) {
         throw new BadRequestError('Invalid wallet balance calculation');
       }
@@ -440,27 +689,50 @@ export class WalletService {
         data: { walletBalance: nextBalance.toFixed(4) },
       });
 
-      return tx.walletTransaction.create({
-        data: {
-          customerId: dto.customerId,
-          type: 'Recharge',
-          amount: dto.amount.toFixed(4),
-          balanceAfter: nextBalance.toFixed(4),
-          status: 'Success',
-          paymentMethod: dto.paymentMethod,
-          gatewayReference: dto.gatewayReference,
-          invoiceNumber: dto.invoiceNumber ?? `INV-${Date.now().toString().slice(-6)}`,
-          note: dto.note ?? `Wallet recharge via ${dto.paymentMethod}`,
-        },
-      });
+      const baseNote = dto.note ?? `Wallet recharge via ${dto.paymentMethod}`;
+      const successNote =
+        dto.orderId && !baseNote.includes(`[order:${dto.orderId}]`)
+          ? `${baseNote} [order:${dto.orderId}]`.slice(0, 255)
+          : baseNote;
+
+      const txRecord =
+        activePendingOrder && activePendingOrder.status === 'Held'
+          ? await tx.walletTransaction.update({
+              where: { id: activePendingOrder.id },
+              data: {
+                status: 'Success',
+                balanceAfter: nextBalance.toFixed(4),
+                paymentMethod: dto.paymentMethod,
+                gatewayReference: dto.gatewayReference,
+                invoiceNumber:
+                  dto.invoiceNumber ?? `INV-${Date.now().toString().slice(-6)}`,
+                note: successNote,
+              },
+            })
+          : await tx.walletTransaction.create({
+              data: {
+                customerId: dto.customerId,
+                type: 'Recharge',
+                amount: creditAmount.toFixed(4),
+                balanceAfter: nextBalance.toFixed(4),
+                status: 'Success',
+                paymentMethod: dto.paymentMethod,
+                gatewayReference: dto.gatewayReference,
+                invoiceNumber:
+                  dto.invoiceNumber ?? `INV-${Date.now().toString().slice(-6)}`,
+                note: successNote,
+              },
+            });
+
+      return { idempotent: false, tx: txRecord };
     });
 
     return {
-      idempotent: false,
+      idempotent: createdTx.idempotent,
       transaction: {
-        ...createdTx,
-        amount: Number(createdTx.amount),
-        balanceAfter: Number(createdTx.balanceAfter),
+        ...createdTx.tx,
+        amount: Number(createdTx.tx.amount),
+        balanceAfter: Number(createdTx.tx.balanceAfter),
       },
     };
   }

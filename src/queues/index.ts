@@ -22,6 +22,10 @@ export interface AutomationRunJobData {
   recipientName: string;
   scheduledJobId?: string;
   variables?: Record<string, string>;
+  workflowResumeNodeId?: string;
+  replyText?: string;
+  buttonPayload?: string;
+  isTest?: boolean;
 }
 
 export interface MetaLeadGenJobData {
@@ -361,36 +365,64 @@ export async function enqueueMessageJob(data: OutboundMessageJobData): Promise<{
   return { queued: false };
 }
 
-export async function enqueueCampaignJob(data: CampaignDispatchJobData): Promise<{ queued: boolean }> {
+export async function enqueueCampaignJob(
+  data: CampaignDispatchJobData,
+  options?: { delayMs?: number }
+): Promise<{ queued: boolean; delayed?: boolean }> {
+  const delayMs = options?.delayMs && options.delayMs > 0 ? Math.round(options.delayMs) : 0;
   if (campaignQueue) {
-    await campaignQueue.add('dispatch-campaign', data);
-    return { queued: true };
+    await campaignQueue.add(
+      'dispatch-campaign',
+      data,
+      delayMs > 0 ? { delay: delayMs } : undefined
+    );
+    return { queued: true, ...(delayMs > 0 ? { delayed: true } : {}) };
   }
   assertQueueAvailableInProduction('campaign-dispatch');
   if (registeredHandlers.onCampaignJob) {
     const handler = registeredHandlers.onCampaignJob;
-    setImmediate(() => {
+    const run = () => {
       handler(data).catch((err) => {
         queueLogger?.error({ err, data }, 'In-process campaign job failed');
       });
-    });
+    };
+    if (delayMs > 0 && configuredNodeEnv !== 'test') {
+      setTimeout(run, Math.min(delayMs, 2_147_483_647));
+    } else {
+      setImmediate(run);
+    }
+    return { queued: false, ...(delayMs > 0 ? { delayed: true } : {}) };
   }
   return { queued: false };
 }
 
-export async function enqueueAutomationJob(data: AutomationRunJobData): Promise<{ queued: boolean }> {
+export async function enqueueAutomationJob(
+  data: AutomationRunJobData,
+  options?: { delayMs?: number }
+): Promise<{ queued: boolean; delayed?: boolean }> {
+  const delayMs = options?.delayMs && options.delayMs > 0 ? Math.round(options.delayMs) : 0;
   if (automationQueue) {
-    await automationQueue.add('run-automation', data);
-    return { queued: true };
+    await automationQueue.add(
+      'run-automation',
+      data,
+      delayMs > 0 ? { delay: delayMs } : undefined
+    );
+    return { queued: true, ...(delayMs > 0 ? { delayed: true } : {}) };
   }
   assertQueueAvailableInProduction('automation-runner');
   if (registeredHandlers.onAutomationJob) {
     const handler = registeredHandlers.onAutomationJob;
-    setImmediate(() => {
+    const run = () => {
       handler(data).catch((err) => {
         queueLogger?.error({ err, data }, 'In-process automation job failed');
       });
-    });
+    };
+    if (delayMs > 0 && configuredNodeEnv !== 'test') {
+      setTimeout(run, Math.min(delayMs, 2_147_483_647));
+    } else {
+      setImmediate(run);
+    }
+    return { queued: false, ...(delayMs > 0 ? { delayed: true } : {}) };
   }
   return { queued: false };
 }

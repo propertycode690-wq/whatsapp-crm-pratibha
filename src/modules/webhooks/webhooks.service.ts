@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import type { Prisma, PrismaClient, TemplateCategory, TemplateStatus } from '@prisma/client';
 import { z } from 'zod';
-import { BadRequestError, ForbiddenError, UnauthorizedError } from '../../common/errors/AppError';
+import { BadRequestError, ForbiddenError, NotFoundError, UnauthorizedError } from '../../common/errors/AppError';
+import { deriveTelegramWebhookSecret } from '../../common/utils/telegramWebhook';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { enqueueMetaWebhookEventJob } from '../../queues';
@@ -1180,7 +1181,7 @@ export class WebhooksService {
               const allowedPrevRecipientStatuses =
                 ALLOWED_PREVIOUS_RECIPIENT_STATUSES[recipientStatus];
 
-              await prisma.campaignRecipient
+              const recUpdate = await prisma.campaignRecipient
                 .updateMany({
                   where: {
                     customerId: channelAccount.customerId,
@@ -1196,7 +1197,47 @@ export class WebhooksService {
                       : {}),
                   },
                 })
-                .catch(() => {});
+                .catch(() => ({ count: 0 }));
+
+              if (
+                recUpdate &&
+                recUpdate.count > 0 &&
+                typeof prisma.campaignRecipient.findMany === 'function' &&
+                typeof (prisma as unknown as { campaign?: { update?: unknown } }).campaign?.update === 'function'
+              ) {
+                const affected = await prisma.campaignRecipient
+                  .findMany({
+                    where: {
+                      customerId: channelAccount.customerId,
+                      externalMessageId: st.id,
+                    },
+                    select: { campaignId: true },
+                  })
+                  .catch(() => []);
+                const uniqueCampaignIds = Array.from(new Set(affected.map((a) => a.campaignId)));
+                for (const campId of uniqueCampaignIds) {
+                  const [sent, delivered, read, failed] = await Promise.all([
+                    prisma.campaignRecipient.count({
+                      where: { campaignId: campId, status: { in: ['Sent', 'Delivered', 'Read'] } },
+                    }),
+                    prisma.campaignRecipient.count({
+                      where: { campaignId: campId, status: { in: ['Delivered', 'Read'] } },
+                    }),
+                    prisma.campaignRecipient.count({
+                      where: { campaignId: campId, status: 'Read' },
+                    }),
+                    prisma.campaignRecipient.count({
+                      where: { campaignId: campId, status: 'Failed' },
+                    }),
+                  ]);
+                  await prisma.campaign
+                    .update({
+                      where: { id: campId },
+                      data: { stats: { sent, delivered, read, failed } },
+                    })
+                    .catch(() => {});
+                }
+              }
             }
 
             if (msgUpdate.count > 0) {
@@ -1494,5 +1535,278 @@ export class WebhooksService {
     });
 
     return true;
+  }
+
+  verifyTelegramSecret(channelAccountId: string, providedSecret?: string): void {
+    if (!z.string().uuid().safeParse(channelAccountId).success) {
+      throw new BadRequestError('Invalid Telegram channelAccountId');
+    }
+    const expectedSecret = deriveTelegramWebhookSecret(channelAccountId, this.env);
+    if (!expectedSecret || !providedSecret) {
+      throw new UnauthorizedError('Missing or unconfigured Telegram webhook secret');
+    }
+    const expectedBuf = Buffer.from(expectedSecret, 'utf8');
+    const providedBuf = Buffer.from(providedSecret.trim(), 'utf8');
+    if (
+      expectedBuf.length !== providedBuf.length ||
+      !crypto.timingSafeEqual(expectedBuf, providedBuf)
+    ) {
+      throw new UnauthorizedError('Invalid Telegram webhook secret');
+    }
+  }
+
+  async ingestTelegramWebhook(channelAccountId: string, rawPayload: unknown) {
+    if (!z.string().uuid().safeParse(channelAccountId).success) {
+      throw new BadRequestError('Invalid Telegram channelAccountId');
+    }
+
+    const telegramChatUserSchema = z.object({
+      id: z.union([z.number().int(), z.string().min(1)]),
+      username: z.string().optional(),
+      first_name: z.string().optional(),
+      last_name: z.string().optional(),
+      type: z.string().optional(),
+    });
+
+    const telegramUpdateSchema = z.object({
+      update_id: z.number().int(),
+      message: z
+        .object({
+          message_id: z.number().int().optional(),
+          date: z.number().int().optional(),
+          text: z.string().optional(),
+          chat: telegramChatUserSchema,
+          from: telegramChatUserSchema.optional(),
+        })
+        .optional(),
+      my_chat_member: z
+        .object({
+          chat: telegramChatUserSchema,
+          from: telegramChatUserSchema.optional(),
+          date: z.number().int().optional(),
+          new_chat_member: z
+            .object({
+              status: z.string(),
+            })
+            .passthrough(),
+        })
+        .optional(),
+    });
+
+    const parsed = telegramUpdateSchema.safeParse(rawPayload);
+    if (!parsed.success) {
+      throw new BadRequestError('Invalid Telegram webhook payload');
+    }
+
+    const prisma = this.getPrisma();
+    const channelAccount = await prisma.channelAccount.findFirst({
+      where: {
+        id: channelAccountId,
+        channelType: 'Telegram',
+        status: 'connected',
+      },
+      select: { id: true, customerId: true },
+    });
+
+    if (!channelAccount) {
+      throw new NotFoundError('Connected Telegram channel account not found');
+    }
+
+    const update = parsed.data;
+    const idempotencyKey = `tg_${channelAccount.id}_${update.update_id}`;
+    let eventRecordId: string | null = null;
+
+    if (typeof (prisma as unknown as { metaWebhookEvent?: { create?: unknown } }).metaWebhookEvent?.create === 'function') {
+      try {
+        const eventRecord = await prisma.metaWebhookEvent.create({
+          data: {
+            idempotencyKey,
+            objectType: 'telegram',
+            entryId: channelAccount.id,
+            customerId: channelAccount.customerId,
+            payload: update as unknown as Prisma.InputJsonValue,
+            status: 'received',
+          },
+          select: { id: true },
+        });
+        eventRecordId = eventRecord.id;
+      } catch (err) {
+        if (isPrismaUniqueConstraintError(err)) {
+          return {
+            received: true,
+            duplicate: true,
+            action: 'ignored' as const,
+          };
+        }
+        throw err;
+      }
+    }
+
+    const now = new Date();
+    let action: 'subscribed' | 'opted_out' | 'blocked' | 'ignored' = 'ignored';
+    let chatId: string | null = null;
+
+    const markSubscriberOptedOut = async (targetChatId: string, preview: string) => {
+      const tgPhone = `tg:${targetChatId}`.slice(0, 32);
+      await prisma.conversation.upsert({
+        where: {
+          customerId_channel_externalContactId: {
+            customerId: channelAccount.customerId,
+            channel: 'Telegram',
+            externalContactId: targetChatId,
+          },
+        },
+        update: {
+          channelAccountId: channelAccount.id,
+          optedOut: true,
+          lastInboundAt: now,
+          lastMessageAt: now,
+          lastMessagePreview: preview.slice(0, 255),
+        },
+        create: {
+          customerId: channelAccount.customerId,
+          channelAccountId: channelAccount.id,
+          channel: 'Telegram',
+          externalContactId: targetChatId,
+          optedOut: true,
+          lastInboundAt: now,
+          lastMessageAt: now,
+          lastMessagePreview: preview.slice(0, 255),
+        },
+      });
+
+      const existingContact = await prisma.contact.findFirst({
+        where: {
+          customerId: channelAccount.customerId,
+          channel: 'Telegram',
+          phone: { in: [tgPhone, targetChatId] },
+          deletedAt: null,
+        },
+        select: { id: true },
+      });
+      if (existingContact) {
+        await prisma.contact.update({
+          where: { id: existingContact.id },
+          data: { consentStatus: 'Opted_Out' },
+        });
+      }
+    };
+
+    try {
+      if (update.my_chat_member) {
+        const memberStatus = update.my_chat_member.new_chat_member.status.toLowerCase();
+        chatId = String(update.my_chat_member.chat.id);
+        if (memberStatus === 'kicked' || memberStatus === 'left') {
+          await markSubscriberOptedOut(chatId, `Telegram member status: ${memberStatus}`);
+          action = 'blocked';
+        }
+      } else if (update.message?.text) {
+        const text = update.message.text.trim();
+        chatId = String(update.message.chat.id);
+        const tgPhone = `tg:${chatId}`.slice(0, 32);
+
+        if (/^\/start(\s|$|@)/i.test(text)) {
+          const userInfo = update.message.from ?? update.message.chat;
+          const fullName = [userInfo.first_name, userInfo.last_name].filter(Boolean).join(' ').trim();
+          const displayName = (
+            fullName ||
+            (userInfo.username ? `@${userInfo.username.replace(/^@/, '')}` : `Telegram User (${chatId})`)
+          ).slice(0, 191);
+
+          await prisma.conversation.upsert({
+            where: {
+              customerId_channel_externalContactId: {
+                customerId: channelAccount.customerId,
+                channel: 'Telegram',
+                externalContactId: chatId,
+              },
+            },
+            update: {
+              channelAccountId: channelAccount.id,
+              optedOut: false,
+              lastInboundAt: now,
+              lastMessageAt: now,
+              lastMessagePreview: text.slice(0, 255),
+            },
+            create: {
+              customerId: channelAccount.customerId,
+              channelAccountId: channelAccount.id,
+              channel: 'Telegram',
+              externalContactId: chatId,
+              optedOut: false,
+              lastInboundAt: now,
+              lastMessageAt: now,
+              lastMessagePreview: text.slice(0, 255),
+            },
+          });
+
+          const existingContact = await prisma.contact.findFirst({
+            where: {
+              customerId: channelAccount.customerId,
+              channel: 'Telegram',
+              phone: { in: [tgPhone, chatId] },
+              deletedAt: null,
+            },
+            select: { id: true },
+          });
+
+          if (existingContact) {
+            await prisma.contact.update({
+              where: { id: existingContact.id },
+              data: {
+                name: displayName,
+                consentStatus: 'Opted_In',
+                lastContactedAt: now,
+              },
+            });
+          } else {
+            await prisma.contact.create({
+              data: {
+                customerId: channelAccount.customerId,
+                channel: 'Telegram',
+                name: displayName,
+                phone: tgPhone,
+                source: 'Telegram',
+                consentStatus: 'Opted_In',
+                lastContactedAt: now,
+              },
+            });
+          }
+          action = 'subscribed';
+        } else if (/^\/stop(\s|$|@)/i.test(text)) {
+          await markSubscriberOptedOut(chatId, text);
+          action = 'opted_out';
+        }
+      }
+
+      if (eventRecordId) {
+        await prisma.metaWebhookEvent
+          .update({
+            where: { id: eventRecordId },
+            data: { status: 'processed', processedAt: new Date(), lastError: null },
+          })
+          .catch(() => {});
+      }
+
+      return {
+        received: true,
+        duplicate: false,
+        action,
+        chatId,
+      };
+    } catch (err) {
+      if (eventRecordId) {
+        await prisma.metaWebhookEvent
+          .update({
+            where: { id: eventRecordId },
+            data: {
+              status: 'failed',
+              lastError: (err instanceof Error ? err.message : String(err)).slice(0, 1000),
+            },
+          })
+          .catch(() => {});
+      }
+      throw err;
+    }
   }
 }

@@ -19,7 +19,7 @@ export const envSchema = z.object({
     .transform((val) =>
       val
         .split(',')
-        .map((origin) => origin.trim())
+        .map((origin) => origin.trim().replace(/\/+$/, ''))
         .filter(Boolean)
     )
     .refine((origins) => origins.length > 0, 'CORS_ORIGINS must include at least one origin'),
@@ -32,6 +32,7 @@ export const envSchema = z.object({
   JWT_REFRESH_EXPIRES_IN: z.string().trim().min(1).default('7d'),
   JWT_REFRESH_TTL_DAYS: z.coerce.number().int().min(1).max(90).default(7),
   WALLET_WEBHOOK_SECRET: z.string().trim().min(16).optional(),
+  TELEGRAM_WEBHOOK_SECRET: z.string().trim().min(16).optional(),
   ENCRYPTION_KEY: z.string().trim().min(32).optional(),
   APP_PUBLIC_URL: z.string().trim().url().default('http://localhost:4000'),
   META_GRAPH_API_VERSION: z.string().trim().min(2).default('v21.0'),
@@ -43,6 +44,8 @@ export const envSchema = z.object({
   GOOGLE_CLIENT_ID: z.string().trim().min(6).optional(),
   GOOGLE_CLIENT_SECRET: z.string().trim().min(6).optional(),
   GOOGLE_REDIRECT_URI: z.string().trim().url().optional(),
+  GOOGLE_ADS_REDIRECT_URI: z.string().trim().url().optional(),
+  GOOGLE_ADS_DEVELOPER_TOKEN: z.string().trim().min(6).optional(),
   GOOGLE_OAUTH_SUCCESS_REDIRECT_URL: z.string().trim().url().optional(),
   OPENAI_API_KEY: z.string().trim().min(10).optional(),
   OPENAI_MODEL: z.string().trim().min(2).default('gpt-4o-mini'),

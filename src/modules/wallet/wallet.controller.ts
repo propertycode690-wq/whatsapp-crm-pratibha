@@ -76,22 +76,44 @@ export class WalletController {
           payment?: {
             entity?: {
               id?: string;
+              order_id?: string;
               amount?: number;
+              currency?: string;
               status?: string;
+              error_description?: string;
+              notes?: { customerId?: string };
+            };
+          };
+          order?: {
+            entity?: {
+              id?: string;
               notes?: { customerId?: string };
             };
           };
         };
       };
       const entity = rzpBody?.payload?.payment?.entity;
-      if (entity?.id && entity?.notes?.customerId && typeof entity.amount === 'number') {
+      const resolvedCustomerId =
+        entity?.notes?.customerId || rzpBody?.payload?.order?.entity?.notes?.customerId;
+      const resolvedOrderId = entity?.order_id || rzpBody?.payload?.order?.entity?.id;
+      if (entity?.id && resolvedCustomerId && typeof entity.amount === 'number') {
+        const eventName = rzpBody.event || 'payment.captured';
+        if (eventName !== 'payment.captured' && eventName !== 'order.paid' && eventName !== 'payment.failed') {
+          sendSuccess(res, { received: true, ignored: true, event: eventName });
+          return;
+        }
+        const isFailed = eventName === 'payment.failed' || entity.status === 'failed';
         const result = await this.walletService.processWebhook({
-          customerId: entity.notes.customerId,
+          customerId: resolvedCustomerId,
           gatewayReference: entity.id,
+          ...(resolvedOrderId ? { orderId: resolvedOrderId } : {}),
           amount: Number((entity.amount / 100).toFixed(4)),
+          ...(entity.currency ? { currency: entity.currency.toUpperCase() } : {}),
           paymentMethod: 'Razorpay',
-          status: rzpBody.event === 'payment.failed' ? 'Failed' : 'Success',
-          note: `Razorpay webhook (${rzpBody.event || 'payment.captured'})`,
+          status: isFailed ? 'Failed' : 'Success',
+          note: isFailed && entity.error_description
+            ? `Razorpay payment.failed: ${entity.error_description}`.slice(0, 255)
+            : `Razorpay webhook (${eventName})`,
         });
         sendSuccess(res, result);
         return;

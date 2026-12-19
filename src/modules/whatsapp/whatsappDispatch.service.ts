@@ -60,13 +60,25 @@ export function isRetryableMetaError(err: unknown): boolean {
   return true;
 }
 
+export interface DispatchDirectOptions {
+  maxAttempts?: number;
+  baseRetryDelayMs?: number;
+}
+
 export class WhatsAppDispatchService {
+  private readonly directMaxAttempts: number;
+  private readonly directBaseRetryDelayMs: number;
+
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
     private readonly env: AppEnv = getEnv(),
     private readonly metaClient: MetaGraphClient = new MetaGraphClient(env),
-    private readonly walletService: WalletService = new WalletService(getPrisma, env)
-  ) {}
+    private readonly walletService: WalletService = new WalletService(getPrisma, env),
+    directOptions: DispatchDirectOptions = {}
+  ) {
+    this.directMaxAttempts = Math.max(1, directOptions.maxAttempts ?? 3);
+    this.directBaseRetryDelayMs = Math.max(1, directOptions.baseRetryDelayMs ?? (env.NODE_ENV === 'test' ? 5 : 1000));
+  }
 
   async resolveWorkspaceCredentials(
     customerId: string
@@ -363,73 +375,88 @@ export class WhatsAppDispatchService {
       return { ok: false, messageId: msgRecord.id, errorReason: reason };
     }
 
-    try {
-      const sent = await this.metaClient.sendWhatsAppMessage({
-        phoneNumberId: creds.phoneNumberId,
-        accessToken: creds.accessToken,
-        to: normalizedPhone,
-        type: params.type,
-        body: params.body,
-        templateName: params.templateName,
-        templateLanguage: params.templateLanguage,
-        templateComponents: params.templateComponents,
-      });
+    let lastErr: unknown = null;
+    for (let attempt = 1; attempt <= this.directMaxAttempts; attempt += 1) {
+      try {
+        const sent = await this.metaClient.sendWhatsAppMessage({
+          phoneNumberId: creds.phoneNumberId,
+          accessToken: creds.accessToken,
+          to: normalizedPhone,
+          type: params.type,
+          body: params.body,
+          templateName: params.templateName,
+          templateLanguage: params.templateLanguage,
+          templateComponents: params.templateComponents,
+        });
 
-      const updated = await prisma.message.update({
-        where: { id: msgRecord.id },
-        data: {
-          status: 'sent',
+        const updated = await prisma.message.update({
+          where: { id: msgRecord.id },
+          data: {
+            status: 'sent',
+            externalMessageId: sent.externalMessageId,
+            errorReason: null,
+          },
+        });
+        realtimeEmitter.emitToTenant(params.customerId, 'conversation:message', updated);
+
+        return {
+          ok: true,
+          messageId: msgRecord.id,
           externalMessageId: sent.externalMessageId,
-          errorReason: null,
-        },
-      });
-      realtimeEmitter.emitToTenant(params.customerId, 'conversation:message', updated);
-
-      return {
-        ok: true,
-        messageId: msgRecord.id,
-        externalMessageId: sent.externalMessageId,
-        walletDeducted: deduction.deducted,
-      };
-    } catch (err) {
-      if (err instanceof MetaGraphError && (err.metaCode === 190 || err.statusCode === 401)) {
-        await this.handleMetaTokenRevoked(params.customerId, creds.channelAccountId);
+          walletDeducted: deduction.deducted,
+        };
+      } catch (err) {
+        lastErr = err;
+        if (err instanceof MetaGraphError && (err.metaCode === 190 || err.statusCode === 401)) {
+          await this.handleMetaTokenRevoked(params.customerId, creds.channelAccountId);
+          break;
+        }
+        if (attempt < this.directMaxAttempts && isRetryableMetaError(err)) {
+          const retryAfterMs =
+            err instanceof MetaGraphError && err.retryAfterSec
+              ? Math.min(err.retryAfterSec * 1000, this.env.NODE_ENV === 'test' ? 50 : 30_000)
+              : 0;
+          const backoffMs = Math.min(this.directBaseRetryDelayMs * 2 ** (attempt - 1), 30_000);
+          await new Promise((resolve) => setTimeout(resolve, Math.max(retryAfterMs, backoffMs)));
+          continue;
+        }
+        break;
       }
-
-      if (
-        deduction.deducted > 0 &&
-        typeof this.walletService.refundMessageDeduction === 'function'
-      ) {
-        await this.walletService
-          .refundMessageDeduction({
-            customerId: params.customerId,
-            idempotencyKey: chargeKey,
-            amount: deduction.deducted,
-            category,
-            campaignId: params.campaignId ?? null,
-            note: `Refund for failed WhatsApp ${params.type} message (${msgRecord.id})`,
-          })
-          .catch(() => {});
-      }
-
-      const reason =
-        err instanceof MetaGraphError
-          ? err.message
-          : err instanceof Error
-          ? err.message
-          : 'Meta Graph API send failed';
-      const failed = await prisma.message.update({
-        where: { id: msgRecord.id },
-        data: { status: 'failed', errorReason: reason.slice(0, 255) },
-      });
-      realtimeEmitter.emitToTenant(params.customerId, 'conversation:message', failed);
-      return {
-        ok: false,
-        messageId: msgRecord.id,
-        errorReason: reason,
-        walletDeducted: 0,
-      };
     }
+
+    if (
+      deduction.deducted > 0 &&
+      typeof this.walletService.refundMessageDeduction === 'function'
+    ) {
+      await this.walletService
+        .refundMessageDeduction({
+          customerId: params.customerId,
+          idempotencyKey: chargeKey,
+          amount: deduction.deducted,
+          category,
+          campaignId: params.campaignId ?? null,
+          note: `Refund for failed WhatsApp ${params.type} message (${msgRecord.id})`,
+        })
+        .catch(() => {});
+    }
+
+    const reason =
+      lastErr instanceof MetaGraphError
+        ? lastErr.message
+        : lastErr instanceof Error
+        ? lastErr.message
+        : 'Meta Graph API send failed';
+    const failed = await prisma.message.update({
+      where: { id: msgRecord.id },
+      data: { status: 'failed', errorReason: reason.slice(0, 255) },
+    });
+    realtimeEmitter.emitToTenant(params.customerId, 'conversation:message', failed);
+    return {
+      ok: false,
+      messageId: msgRecord.id,
+      errorReason: reason,
+      walletDeducted: 0,
+    };
   }
 }
 

@@ -4,6 +4,7 @@ import { sendSuccess } from '../../common/responses/apiResponse';
 import {
   automationIdParamsSchema,
   createAutomationDtoSchema,
+  executeWorkflowDtoSchema,
   listAutomationsQuerySchema,
   testAutomationDtoSchema,
   updateAutomationDtoSchema,
@@ -64,6 +65,14 @@ export class AutomationsController {
     const { id } = automationIdParamsSchema.parse(req.params);
     const dto = testAutomationDtoSchema.parse(req.body);
     const execution = await this.automationsService.testRun(id, dto, actor);
+    sendSuccess(res, execution, 201);
+  };
+
+  execute = async (req: Request, res: Response): Promise<void> => {
+    const actor = getAutomationActor(req);
+    const { id } = automationIdParamsSchema.parse(req.params);
+    const dto = executeWorkflowDtoSchema.parse(req.body);
+    const execution = await this.automationsService.executeWorkflow(id, dto, actor);
     sendSuccess(res, execution, 201);
   };
 }

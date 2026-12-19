@@ -24,6 +24,7 @@ const UUID_AGENT_1 = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 const UUID_LEAD_1 = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 
 const RAW_KEY_T1 = 'wcrm_live_tenant1_valid_key_000000000000000000000001';
+const RAW_KEY_T2 = 'wcrm_live_tenant2_valid_key_000000000000000000000003';
 const RAW_KEY_REVOKED = 'wcrm_live_tenant1_revoked_key_0000000000000000000002';
 
 function createMockPrisma() {
@@ -34,6 +35,15 @@ function createMockPrisma() {
       integrationId: UUID_INTEGRATION_1,
       keyPrefix: RAW_KEY_T1.slice(0, 18),
       keyHash: hashApiKey(RAW_KEY_T1),
+      lastUsedAt: null as Date | null,
+      revokedAt: null as Date | null,
+    },
+    {
+      id: 'key-2',
+      customerId: UUID_CUST_2,
+      integrationId: null,
+      keyPrefix: RAW_KEY_T2.slice(0, 18),
+      keyHash: hashApiKey(RAW_KEY_T2),
       lastUsedAt: null as Date | null,
       revokedAt: null as Date | null,
     },
@@ -83,8 +93,12 @@ function createMockPrisma() {
 
   const syncLogs: Array<Record<string, unknown>> = [];
   const leads: Array<Record<string, unknown>> = [];
+  const appointments: Array<Record<string, unknown>> = [];
+  const memberships: Array<Record<string, unknown>> = [];
+  const paymentInvoices: Array<Record<string, unknown>> = [];
 
   const prisma = {
+    $transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(prisma),
     workspaceApiKey: {
       findUnique: async ({ where }: { where: { keyHash: string } }) =>
         apiKeys.find((k) => k.keyHash === where.keyHash) ?? null,
@@ -133,6 +147,80 @@ function createMockPrisma() {
         return target;
       },
     },
+    appointment: {
+      upsert: async ({
+        where,
+        update,
+        create,
+      }: {
+        where: { customerId_externalAppointmentId: { customerId: string; externalAppointmentId: string } };
+        update: Record<string, unknown>;
+        create: Record<string, unknown>;
+      }) => {
+        const existing = appointments.find(
+          (a) =>
+            a.customerId === where.customerId_externalAppointmentId.customerId &&
+            a.externalAppointmentId === where.customerId_externalAppointmentId.externalAppointmentId
+        );
+        if (existing) {
+          Object.assign(existing, update);
+          return existing;
+        }
+        const row = { id: crypto.randomUUID(), createdAt: new Date(), ...create };
+        appointments.push(row);
+        return row;
+      },
+    },
+    contactMembership: {
+      upsert: async ({
+        where,
+        update,
+        create,
+      }: {
+        where: { customerId_externalId: { customerId: string; externalId: string } };
+        update: Record<string, unknown>;
+        create: Record<string, unknown>;
+      }) => {
+        const existing = memberships.find(
+          (m) =>
+            m.customerId === where.customerId_externalId.customerId &&
+            m.externalId === where.customerId_externalId.externalId
+        );
+        if (existing) {
+          Object.assign(existing, update);
+          return existing;
+        }
+        const row = { id: crypto.randomUUID(), createdAt: new Date(), ...create };
+        memberships.push(row);
+        return row;
+      },
+    },
+    paymentInvoice: {
+      findMany: async ({
+        where,
+      }: {
+        where: { customerId: string; OR: Array<{ externalId?: string; invoiceNumber?: string }> };
+      }) =>
+        paymentInvoices.filter(
+          (p) =>
+            p.customerId === where.customerId &&
+            where.OR.some(
+              (cond) =>
+                (cond.externalId && p.externalId === cond.externalId) ||
+                (cond.invoiceNumber && p.invoiceNumber === cond.invoiceNumber)
+            )
+        ),
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        const row = { id: crypto.randomUUID(), createdAt: new Date(), ...data };
+        paymentInvoices.push(row);
+        return row;
+      },
+      update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+        const row = paymentInvoices.find((p) => p.id === where.id)!;
+        Object.assign(row, data);
+        return row;
+      },
+    },
     externalSyncLog: {
       create: async ({ data }: { data: Record<string, unknown> }) => {
         const log = { id: crypto.randomUUID(), createdAt: new Date(), ...data };
@@ -153,6 +241,9 @@ function createMockPrisma() {
     contacts,
     syncLogs,
     leads,
+    appointments,
+    memberships,
+    paymentInvoices,
   };
 }
 
@@ -259,7 +350,7 @@ describe('POST /api/v1/external/contacts', () => {
         contacts: [
           { name: 'First Name', phone: '+919800000001' },
           { name: 'Updated In Batch', phone: '+919800000001' },
-          { name: 'Extra Field', phone: '+919800000002', email: 'notallowed@example.com' },
+          { name: 'Extra Field', phone: '+919800000002', patientDescription: 'not allowed' },
           { name: 'Bad Phone', phone: '123' },
         ],
       });
@@ -342,5 +433,294 @@ describe('POST /api/v1/external/contacts', () => {
 
     expect(limitedRes.status).toBe(429);
     expect(limitedRes.body.error?.code).toBe('RATE_LIMIT_EXCEEDED');
+  });
+
+  it('supports unified optional contact fields, nested appointments/memberships/payments, idempotent externalId upserts, and cross-tenant isolation', async () => {
+    const fullRes = await request(app)
+      .post('/api/v1/external/contacts')
+      .set('X-API-Key', RAW_KEY_T1)
+      .send({
+        contacts: [
+          {
+            name: 'Rahul Sharma',
+            phone: '+919876543210',
+            email: 'rahul@example.com',
+            organization: 'ABC Clinic',
+            label: 'Patient',
+            source: 'Clinic Software',
+            externalId: 'PAT-1001',
+            dateOfBirth: '1995-05-12',
+            description: 'Regular patient',
+            preferredLanguage: 'en',
+            timezone: 'Asia/Kolkata',
+            address: 'Indore, Madhya Pradesh',
+            appointments: [
+              {
+                externalId: 'APT-501',
+                bookingId: 'BK-501',
+                serviceName: 'Dental Checkup',
+                appointmentDate: '2026-12-22',
+                appointmentTime: '10:30',
+                staffName: 'Dr. Sharma',
+                location: 'Branch A',
+                status: 'CONFIRMED',
+              },
+              {
+                externalId: 'APT-502',
+                serviceName: 'X-Ray',
+                appointmentDate: '2026-12-23',
+                appointmentTime: '14:00',
+                status: 'SCHEDULED',
+              },
+            ],
+            memberships: [
+              {
+                externalId: 'MEM-101',
+                planName: 'Premium',
+                startDate: '2026-12-01',
+                expiryDate: '2027-12-01',
+                status: 'ACTIVE',
+              },
+              {
+                externalId: 'MEM-102',
+                planName: 'Dental Addon',
+                status: 'PENDING',
+              },
+            ],
+            payments: [
+              {
+                externalId: 'PAY-201',
+                invoiceNo: 'INV-1001',
+                amount: 2500,
+                currency: 'INR',
+                dueDate: '2026-12-25',
+                paymentLink: 'https://example.com/pay/1001',
+                status: 'PENDING',
+              },
+              {
+                externalId: 'PAY-202',
+                amount: 500,
+                dueDate: '2026-12-26',
+                status: 'PAID',
+              },
+            ],
+          },
+        ],
+      });
+
+    expect(fullRes.status).toBe(201);
+    expect(fullRes.body.data).toMatchObject({
+      success: true,
+      created: 1,
+      updated: 0,
+      failed: 0,
+      nestedSummary: {
+        appointmentsUpserted: 2,
+        membershipsUpserted: 2,
+        paymentsUpserted: 2,
+      },
+    });
+    expect(mock.appointments).toHaveLength(2);
+    expect(mock.memberships).toHaveLength(2);
+    expect(mock.paymentInvoices).toHaveLength(2);
+    const createdRahul = mock.contacts.find((c) => c.phone === '+919876543210')!;
+    expect(createdRahul.consentStatus).toBe('Consent_Pending');
+    expect(createdRahul.companyName).toBe('ABC Clinic');
+    expect(createdRahul.description).toBe('Regular patient');
+
+    const upsertRes = await request(app)
+      .post('/api/v1/external/contacts')
+      .set('X-API-Key', RAW_KEY_T1)
+      .send({
+        contacts: [
+          {
+            name: 'Rahul Sharma Updated',
+            phone: '+919876543210',
+            appointments: [
+              {
+                externalId: 'APT-501',
+                serviceName: 'Dental Checkup Follow-up',
+                appointmentDate: '2026-12-24',
+                appointmentTime: '11:00',
+                status: 'RESCHEDULED',
+              },
+            ],
+            memberships: [],
+          },
+        ],
+      });
+    expect(upsertRes.status).toBe(200);
+    expect(mock.appointments).toHaveLength(2);
+    expect(mock.memberships).toHaveLength(2);
+    expect(mock.paymentInvoices).toHaveLength(2);
+    expect(mock.appointments.find((a) => a.externalAppointmentId === 'APT-501')?.status).toBe('Rescheduled');
+    expect(createdRahul.description).toBe('Regular patient');
+
+    const t2Res = await request(app)
+      .post('/api/v1/external/contacts')
+      .set('X-API-Key', RAW_KEY_T2)
+      .send({
+        contacts: [
+          {
+            name: 'Tenant 2 Rahul',
+            phone: '+919876543210',
+            appointments: [
+              {
+                externalId: 'APT-501',
+                serviceName: 'T2 Service',
+                appointmentDate: '2026-12-22',
+                appointmentTime: '09:00',
+                status: 'CONFIRMED',
+              },
+            ],
+            memberships: [{ externalId: 'MEM-101', planName: 'T2 Plan', status: 'ACTIVE' }],
+            payments: [{ externalId: 'PAY-201', amount: 100, dueDate: '2026-12-30', status: 'PENDING' }],
+          },
+        ],
+      });
+    expect(t2Res.status).toBe(201);
+    expect(mock.appointments).toHaveLength(3);
+    expect(mock.memberships).toHaveLength(3);
+    expect(mock.paymentInvoices).toHaveLength(3);
+
+    const partialRes = await request(app)
+      .post('/api/v1/external/contacts')
+      .set('X-API-Key', RAW_KEY_T1)
+      .send({
+        contacts: [
+          {
+            name: 'Apt Only',
+            phone: '+919800000001',
+            appointments: [{ externalId: 'A1', serviceName: 'Consult', appointmentDate: '2026-12-25', appointmentTime: '10:00' }],
+          },
+          {
+            name: 'Mem Only',
+            phone: '+919800000002',
+            memberships: [{ externalId: 'M1', planName: 'Gold' }],
+          },
+          {
+            name: 'Pay Only',
+            phone: '+919800000003',
+            payments: [{ externalId: 'P1', amount: 999, dueDate: '2026-12-28' }],
+          },
+          {
+            name: 'Bad Nested',
+            phone: '+919800000004',
+            appointments: [{ externalId: 'A2', serviceName: 'Bad', appointmentDate: '2026-02-30', appointmentTime: '25:99', status: 'BOGUS' }],
+            payments: [{ externalId: 'P2', amount: -50, dueDate: 'bad-date', status: 'INVALID' }],
+          },
+        ],
+      });
+    expect(partialRes.status).toBe(200);
+    expect(partialRes.body.data).toMatchObject({
+      success: true,
+      totalReceived: 4,
+      created: 3,
+      failed: 1,
+    });
+  });
+
+  it('enforces >64-char externalId invoiceNo rule, handles concurrent appointments, repeated payments, and rejects ambiguous invoice updates', async () => {
+    const longExtId = 'PAY_' + 'X'.repeat(80); // 84 chars (>64, <=128)
+
+    // 1. >64-char payment externalId without invoiceNo is rejected; with invoiceNo <=64 it succeeds
+    const lenRes = await request(app)
+      .post('/api/v1/external/contacts')
+      .set('X-API-Key', RAW_KEY_T1)
+      .send({
+        contacts: [
+          {
+            name: 'Missing InvoiceNo',
+            phone: '+919800000010',
+            payments: [{ externalId: longExtId, amount: 100, dueDate: '2026-12-30' }],
+          },
+          {
+            name: 'Valid Long ExternalId',
+            phone: '+919800000011',
+            payments: [{ externalId: longExtId, invoiceNo: 'INV-LONG-1', amount: 250, dueDate: '2026-12-30' }],
+          },
+        ],
+      });
+    expect(lenRes.status).toBe(200);
+    expect(lenRes.body.data).toMatchObject({ created: 1, failed: 1 });
+    expect(mock.paymentInvoices.find((p) => p.invoiceNumber === 'INV-LONG-1')?.externalId).toBe(longExtId);
+
+    // 2. Concurrent identical appointment requests produce only 1 appointment per tenant
+    const aptPayload = {
+      contacts: [
+        {
+          name: 'Concurrent Apt',
+          phone: '+919800000012',
+          appointments: [
+            {
+              externalId: 'APT-CONC-1',
+              serviceName: 'Consultation',
+              appointmentDate: '2026-12-28',
+              appointmentTime: '15:00',
+              status: 'CONFIRMED',
+            },
+          ],
+        },
+      ],
+    };
+    await Promise.all([
+      request(app).post('/api/v1/external/contacts').set('X-API-Key', RAW_KEY_T1).send(aptPayload),
+      request(app).post('/api/v1/external/contacts').set('X-API-Key', RAW_KEY_T1).send(aptPayload),
+    ]);
+    expect(mock.appointments.filter((a) => a.externalAppointmentId === 'APT-CONC-1')).toHaveLength(1);
+
+    // 3. Repeated payment pushes update existing invoice without duplicates
+    await request(app)
+      .post('/api/v1/external/contacts')
+      .set('X-API-Key', RAW_KEY_T1)
+      .send({
+        contacts: [
+          {
+            name: 'Valid Long ExternalId',
+            phone: '+919800000011',
+            payments: [{ externalId: longExtId, invoiceNo: 'INV-LONG-1', amount: 250, dueDate: '2026-12-30', status: 'PAID' }],
+          },
+        ],
+      });
+    expect(mock.paymentInvoices.filter((p) => p.externalId === longExtId)).toHaveLength(1);
+    expect(mock.paymentInvoices.find((p) => p.externalId === longExtId)?.status).toBe('Paid');
+
+    // 4. Ambiguous payment update where externalId and invoiceNumber belong to different invoices is rejected
+    await request(app)
+      .post('/api/v1/external/contacts')
+      .set('X-API-Key', RAW_KEY_T1)
+      .send({
+        contacts: [
+          {
+            name: 'Ambiguity Owner',
+            phone: '+919800000013',
+            payments: [
+              { externalId: 'PAY-AMB-1', invoiceNo: 'INV-AMB-1', amount: 100, dueDate: '2026-12-30' },
+              { externalId: 'PAY-AMB-2', invoiceNo: 'INV-AMB-2', amount: 200, dueDate: '2026-12-30' },
+            ],
+          },
+        ],
+      });
+
+    const ambRes = await request(app)
+      .post('/api/v1/external/contacts')
+      .set('X-API-Key', RAW_KEY_T1)
+      .send({
+        contacts: [
+          {
+            name: 'Ambiguity Owner',
+            phone: '+919800000013',
+            payments: [
+              { externalId: 'PAY-AMB-1', invoiceNo: 'INV-AMB-2', amount: 999, dueDate: '2026-12-30' },
+            ],
+          },
+        ],
+      });
+    expect(ambRes.status).toBe(200);
+    expect(ambRes.body.data).toMatchObject({ failed: 1 });
+    expect(ambRes.body.data.errors[0].error).toContain('Ambiguous payment update');
+    // Neither invoice was modified
+    expect(mock.paymentInvoices.find((p) => p.externalId === 'PAY-AMB-1')?.totalAmount).toBe(100);
+    expect(mock.paymentInvoices.find((p) => p.externalId === 'PAY-AMB-2')?.totalAmount).toBe(200);
   });
 });
