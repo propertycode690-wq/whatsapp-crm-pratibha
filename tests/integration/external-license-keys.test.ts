@@ -328,10 +328,18 @@ describe('Phase 1 — External Software Integration: License & API Key Managemen
     const assignRes = await request(app)
       .post('/api/v1/external-integrations/licenses')
       .set('Authorization', `Bearer ${superToken}`)
-      .send({ customerId: CUST_A, softwareName: 'Clinic ERP', status: 'Active', maxApiKeys: 3 });
+      .send({ customerId: CUST_A, softwareName: 'Clinic ERP', status: 'Active' });
     expect(assignRes.status).toBe(201);
     expect(assignRes.body.data.status).toBe('Active');
     expect(assignRes.body.data.activatedAt).toBeTruthy();
+
+    // Super Admin updates software name while Active
+    const updateNameRes = await request(app)
+      .post('/api/v1/external-integrations/licenses')
+      .set('Authorization', `Bearer ${superToken}`)
+      .send({ customerId: CUST_A, softwareName: 'Dental ERP v2', status: 'Active' });
+    expect(updateNameRes.status).toBe(201);
+    expect(updateNameRes.body.data.softwareName).toBe('Dental ERP v2');
 
     // Super Admin lists & checks license
     const listRes = await request(app)
@@ -359,6 +367,13 @@ describe('Phase 1 — External Software Integration: License & API Key Managemen
     expect(revRes.status).toBe(200);
     expect(revRes.body.data.status).toBe('Revoked');
     expect(revRes.body.data.revokedAt).toBeTruthy();
+
+    // Revoked license cannot be silently reactivated through ordinary edit
+    const silentEditRes = await request(app)
+      .post('/api/v1/external-integrations/licenses')
+      .set('Authorization', `Bearer ${superToken}`)
+      .send({ customerId: CUST_A, softwareName: 'Clinic ERP', status: 'Active' });
+    expect(silentEditRes.status).toBe(400);
   });
 
   it('supports Workspace Admin API key generation, hashing, listing, revocation, regeneration, and enforces license & tenant isolation', async () => {
@@ -453,7 +468,7 @@ describe('Phase 1 — External Software Integration: License & API Key Managemen
       .send({ contacts: [{ name: 'Amit Verma', phone: '+919812345678' }] });
     expect(pushWithRegen.status).toBe(201);
 
-    // Deactivating / revoking / expiring license blocks external push even with valid API key
+    // Deactivating or revoking license blocks external push & API key generation
     await request(app)
       .patch(`/api/v1/external-integrations/licenses/${CUST_A}/deactivate`)
       .set('Authorization', `Bearer ${superToken}`);
@@ -463,21 +478,20 @@ describe('Phase 1 — External Software Integration: License & API Key Managemen
       .send({ contacts: [{ name: 'Blocked', phone: '+919812345679' }] });
     expect(inactiveLicPush.status).toBe(403);
 
-    // Reactivate with expired expiresAt -> also rejected
+    const inactiveKeyGen = await request(app)
+      .post('/api/v1/external-integrations/api-keys')
+      .set('Authorization', `Bearer ${adminAToken}`)
+      .send({ name: 'Should Fail' });
+    expect(inactiveKeyGen.status).toBe(403);
+
     await request(app)
-      .post('/api/v1/external-integrations/licenses')
-      .set('Authorization', `Bearer ${superToken}`)
-      .send({
-        customerId: CUST_A,
-        softwareName: 'Clinic ERP',
-        status: 'Active',
-        expiresAt: new Date(Date.now() - 60_000).toISOString(),
-      });
-    const expiredLicPush = await request(app)
+      .patch(`/api/v1/external-integrations/licenses/${CUST_A}/revoke`)
+      .set('Authorization', `Bearer ${superToken}`);
+    const revokedLicPush = await request(app)
       .post('/api/v1/external/contacts')
       .set('X-API-Key', rawKeyA2)
-      .send({ contacts: [{ name: 'Expired', phone: '+919812345680' }] });
-    expect(expiredLicPush.status).toBe(403);
+      .send({ contacts: [{ name: 'Revoked', phone: '+919812345680' }] });
+    expect(revokedLicPush.status).toBe(403);
   });
 
   it('lists workspace memberships with RBAC, tenant isolation, search, status filter, and pagination', async () => {

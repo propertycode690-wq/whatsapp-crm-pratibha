@@ -15,26 +15,56 @@ export class OpenAiProvider implements AiProvider {
 
   async generateCompletion(request: AiCompletionRequest): Promise<AiCompletionResponse> {
     const model = request.model || this.defaultModel;
-    const response = await this.fetchImpl('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      signal: AbortSignal.timeout(25000),
-      headers: {
-        Authorization: `Bearer ${request.apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
+    const maxCompletionTokens = request.maxTokens ?? 400;
+
+    const sendChatRequest = async (opts: {
+      useLegacyMaxTokens?: boolean;
+      omitTemperature?: boolean;
+    }) => {
+      const bodyPayload: Record<string, unknown> = {
         model,
         messages: request.messages,
-        max_tokens: request.maxTokens ?? 400,
-        temperature: request.temperature ?? 0.4,
-      }),
-    });
+        ...(opts.useLegacyMaxTokens
+          ? { max_tokens: maxCompletionTokens }
+          : { max_completion_tokens: maxCompletionTokens }),
+      };
+      if (!opts.omitTemperature) {
+        bodyPayload.temperature = request.temperature ?? 0.4;
+      }
 
-    const payload = (await response.json().catch(() => ({}))) as {
-      choices?: Array<{ message?: { content?: string } }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
-      error?: { message?: string };
+      const res = await this.fetchImpl('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        signal: AbortSignal.timeout(25000),
+        headers: {
+          Authorization: `Bearer ${request.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(bodyPayload),
+      });
+
+      const data = (await res.json().catch(() => ({}))) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+        error?: { message?: string; param?: string };
+      };
+      return { res, data };
     };
+
+    let { res: response, data: payload } = await sendChatRequest({});
+
+    if (!response.ok && response.status === 400) {
+      const errMsg = String(payload?.error?.message || '').toLowerCase();
+      const errParam = String(payload?.error?.param || '').toLowerCase();
+      if (errParam === 'max_completion_tokens' || errMsg.includes('max_completion_tokens')) {
+        ({ res: response, data: payload } = await sendChatRequest({
+          useLegacyMaxTokens: true,
+        }));
+      } else if (errParam === 'temperature' || errMsg.includes('temperature')) {
+        ({ res: response, data: payload } = await sendChatRequest({
+          omitTemperature: true,
+        }));
+      }
+    }
 
     if (!response.ok) {
       throw new BadRequestError(

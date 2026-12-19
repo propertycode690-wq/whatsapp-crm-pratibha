@@ -1,9 +1,11 @@
+import zlib from 'node:zlib';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
+import { upsertSharedLeadSafe } from '../leads/sharedLead.utils';
 import type { WhatsAppDispatchService } from '../whatsapp/whatsappDispatch.service';
 import type { InboundMessageHookPayload } from '../webhooks/webhooks.service';
 import type { AiChatMessage, AiProviderId } from './providers/aiProvider.interface';
@@ -24,12 +26,34 @@ export const upsertAiAgentDtoSchema = z
   })
   .strict();
 
+export const knowledgeTypeEnum = z.enum(['faq', 'document', 'product', 'service', 'pricing', 'policy']);
+
 export const createKnowledgeDtoSchema = z
   .object({
     customerId: z.string().uuid().optional(),
-    type: z.enum(['faq', 'document', 'product', 'policy']).default('faq'),
+    type: knowledgeTypeEnum.default('faq'),
     title: z.string().trim().min(2).max(191),
     content: z.string().trim().min(2).max(10000),
+  })
+  .strict();
+
+export const updateKnowledgeDtoSchema = z
+  .object({
+    type: knowledgeTypeEnum.optional(),
+    title: z.string().trim().min(2).max(191).optional(),
+    content: z.string().trim().min(2).max(10000).optional(),
+  })
+  .strict()
+  .refine((v) => v.type !== undefined || v.title !== undefined || v.content !== undefined, {
+    message: 'At least one field (type, title, or content) is required',
+  });
+
+export const uploadPdfKnowledgeDtoSchema = z
+  .object({
+    customerId: z.string().uuid().optional(),
+    title: z.string().trim().min(2).max(191),
+    type: knowledgeTypeEnum.default('document'),
+    pdfBase64: z.string().trim().min(16).max(8_000_000),
   })
   .strict();
 
@@ -184,6 +208,116 @@ export class AiAgentService {
     });
   }
 
+  async updateKnowledge(
+    id: string,
+    dto: z.infer<typeof updateKnowledgeDtoSchema>,
+    actor: AiActorContext
+  ) {
+    const prisma = this.getPrisma();
+    const existing = await prisma.aiKnowledgeItem.findFirst({
+      where: {
+        id,
+        deletedAt: null,
+        ...(actor.role !== ACTIVE_ROLES.SUPER_ADMIN && actor.tenantCustomerId
+          ? { customerId: actor.tenantCustomerId }
+          : {}),
+      },
+      select: { id: true },
+    });
+    if (!existing) throw new NotFoundError('Knowledge item not found');
+
+    return prisma.aiKnowledgeItem.update({
+      where: { id: existing.id },
+      data: {
+        ...(dto.type !== undefined ? { type: dto.type } : {}),
+        ...(dto.title !== undefined ? { title: dto.title } : {}),
+        ...(dto.content !== undefined ? { content: dto.content } : {}),
+      },
+    });
+  }
+
+  private extractTextFromPdfBuffer(buffer: Buffer): string {
+    if (buffer.length > 5 * 1024 * 1024) {
+      throw new BadRequestError('PDF file exceeds maximum 5 MB size');
+    }
+    const header = buffer.subarray(0, 5).toString('latin1');
+    if (!header.startsWith('%PDF-')) {
+      throw new BadRequestError('Uploaded file is not a valid PDF document');
+    }
+
+    const raw = buffer.toString('latin1');
+    const textChunks: string[] = [];
+
+    const extractPdfOperators = (source: string) => {
+      const tjMatches = source.matchAll(/\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj/g);
+      for (const m of tjMatches) {
+        if (m[1]) textChunks.push(m[1]);
+      }
+      const tjArrayMatches = source.matchAll(/\[([^\]]+)\]\s*TJ/g);
+      for (const arr of tjArrayMatches) {
+        const inner = arr[1] ?? '';
+        for (const str of inner.matchAll(/\(([^()\\]*(?:\\.[^()\\]*)*)\)/g)) {
+          if (str[1]) textChunks.push(str[1]);
+        }
+      }
+    };
+
+    extractPdfOperators(raw);
+
+    const streamMatches = raw.matchAll(/stream[\r\n]+([\s\S]*?)[\r\n]+endstream/g);
+    for (const m of streamMatches) {
+      const streamStr = m[1];
+      if (!streamStr) continue;
+      const streamBuf = Buffer.from(streamStr, 'latin1');
+      try {
+        const inflated = zlib.inflateSync(streamBuf).toString('latin1');
+        extractPdfOperators(inflated);
+      } catch {
+        // Ignore non-FlateDecode or image/font binary streams
+      }
+    }
+
+    const cleaned = textChunks
+      .map((s) =>
+        s
+          .replace(/\\n/g, '\n')
+          .replace(/\\r/g, ' ')
+          .replace(/\\t/g, ' ')
+          .replace(/\\\(/g, '(')
+          .replace(/\\\)/g, ')')
+          .replace(/\\\\/g, '\\')
+      )
+      .join(' ')
+      .replace(/[^\x20-\x7E\n]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (cleaned.length < 5) {
+      throw new BadRequestError(
+        'Could not extract searchable text from this PDF (scanned/image-only PDFs are not supported). Please paste the text or upload a text-based PDF.'
+      );
+    }
+
+    return cleaned.slice(0, 10000);
+  }
+
+  async uploadPdfKnowledge(dto: z.infer<typeof uploadPdfKnowledgeDtoSchema>, actor: AiActorContext) {
+    const prisma = this.getPrisma();
+    const customerId = this.resolveCustomerId(dto.customerId, actor);
+    const base64Clean = dto.pdfBase64.replace(/^data:application\/pdf;base64,/i, '').trim();
+    const buffer = Buffer.from(base64Clean, 'base64');
+    const extractedContent = this.extractTextFromPdfBuffer(buffer);
+
+    return prisma.aiKnowledgeItem.create({
+      data: {
+        customerId,
+        type: dto.type,
+        title: dto.title,
+        content: extractedContent,
+      },
+    });
+  }
+
   async deleteKnowledge(id: string, actor: AiActorContext) {
     const prisma = this.getPrisma();
     const existing = await prisma.aiKnowledgeItem.findFirst({
@@ -234,18 +368,32 @@ export class AiAgentService {
     ignoreEnabledFlag?: boolean;
   }) {
     const prisma = this.getPrisma();
-    const [config, knowledgeItems, customer] = await Promise.all([
+    const [config, allKnowledgeItems, customer] = await Promise.all([
       prisma.aiAgentConfig.findUnique({ where: { customerId: params.customerId } }),
       prisma.aiKnowledgeItem.findMany({
         where: { customerId: params.customerId, deletedAt: null },
         orderBy: { createdAt: 'desc' },
-        take: 25,
+        take: 100,
       }),
       prisma.customer.findFirst({
         where: { id: params.customerId, deletedAt: null },
         select: { companyName: true, industry: true },
       }),
     ]);
+
+    const queryTokens = params.userMessage
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 2);
+    const knowledgeItems = [...allKnowledgeItems]
+      .map((item) => {
+        const hay = `${item.type} ${item.title} ${item.content}`.toLowerCase();
+        const score = queryTokens.reduce((acc, tok) => (hay.includes(tok) ? acc + 1 : acc), 0);
+        return { item, score };
+      })
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 25)
+      .map((x) => x.item);
 
     if (!params.ignoreEnabledFlag && !config?.agentEnabled) {
       return { generated: false as const, reason: 'AI_AGENT_DISABLED' };
@@ -298,11 +446,19 @@ export class AiAgentService {
             .join('\n')
         : 'No custom knowledge base items configured yet.';
 
+    const settingsObj =
+      config?.settings && typeof config.settings === 'object'
+        ? (config.settings as { model?: string; temperature?: number; tone?: string })
+        : {};
+    const replyTone = settingsObj.tone || 'Professional & Helpful';
+
     const businessName = customer?.companyName || 'Our Business';
     const systemPrompt = [
-      `You are the WhatsApp AI Customer Support & Sales Assistant for ${businessName}.`,
+      `You are the WhatsApp AI Sales & Customer Support Assistant for ${businessName}.`,
+      `Reply Tone: ${replyTone}.`,
       config?.systemInstructions ||
-        'Reply concisely, politely, and accurately in the customer’s language. Do not invent prices or policies not in the knowledge base.',
+        'Reply concisely, politely, and accurately in the customer’s language.',
+      'Strict Grounding Rules:\n- Answer ONLY using the Business Knowledge Base below.\n- NEVER invent prices, discounts, policies, availability, or product details not explicitly stated.\n- If the user asks something not covered in the Knowledge Base or requests human assistance, politely tell them you will connect them with a human team member and append [HANDOVER_NEEDED] at the very end.\n- If the user shows genuine interest in buying, pricing, demo, or availing a product/service, append [LEAD_QUALIFIED: <brief 1-line requirement>] at the very end.',
       `\nBusiness Knowledge Base:\n${kbBlock}`,
     ].join('\n\n');
 
@@ -331,11 +487,6 @@ export class AiAgentService {
       messages.push({ role: 'user', content: params.userMessage });
     }
 
-    const settingsObj =
-      config?.settings && typeof config.settings === 'object'
-        ? (config.settings as { model?: string; temperature?: number })
-        : {};
-
     const provider = this.providerRegistry.getProvider(primaryProvider);
     const completion = await provider.generateCompletion({
       messages,
@@ -343,6 +494,18 @@ export class AiAgentService {
       model: settingsObj.model,
       temperature: settingsObj.temperature,
     });
+
+    const rawReply = completion.reply;
+    const handoverNeeded =
+      /\[HANDOVER_NEEDED\]/i.test(rawReply) ||
+      /\b(human|agent|representative|manager|call me|speak to someone)\b/i.test(params.userMessage);
+    const leadMatch = /\[LEAD_QUALIFIED:\s*([^\]]+)\]/i.exec(rawReply);
+    const qualifiedRequirement = leadMatch?.[1]?.trim() || null;
+
+    const cleanReply = rawReply
+      .replace(/\[HANDOVER_NEEDED\]/gi, '')
+      .replace(/\[LEAD_QUALIFIED:[^\]]*\]/gi, '')
+      .trim();
 
     if (typeof (prisma as unknown as { aiActivityLog?: unknown }).aiActivityLog === 'object') {
       await prisma.aiActivityLog
@@ -362,10 +525,12 @@ export class AiAgentService {
 
     return {
       generated: true as const,
-      reply: completion.reply,
+      reply: cleanReply || rawReply,
       provider: completion.provider,
       model: completion.model,
       estimatedCostUsd: completion.estimatedCostUsd,
+      handoverNeeded,
+      qualifiedRequirement,
     };
   }
 
@@ -397,7 +562,49 @@ export class AiAgentService {
       userMessage: payload.bodyText,
     });
 
-    if (!generated.generated || !this.whatsappDispatch) return;
+    if (!generated.generated) return;
+
+    const prisma = this.getPrisma();
+
+    // Pause AI automatically when human handover is triggered
+    if (generated.handoverNeeded && payload.conversationId && typeof prisma.conversation?.update === 'function') {
+      await prisma.conversation
+        .update({
+          where: { id: payload.conversationId },
+          data: { aiPaused: true },
+        })
+        .catch(() => {});
+    }
+
+    // Create/update Lead only when customer shows genuine product/service interest
+    if (generated.qualifiedRequirement && typeof prisma.lead?.findFirst === 'function') {
+      const contact =
+        typeof prisma.contact?.findFirst === 'function'
+          ? await prisma.contact
+              .findFirst({
+                where: { customerId: payload.customerId, phone: payload.fromPhone, deletedAt: null },
+                select: { name: true, email: true },
+              })
+              .catch(() => null)
+          : null;
+
+      await upsertSharedLeadSafe(
+        prisma,
+        {
+          customerId: payload.customerId,
+          name: contact?.name || payload.fromPhone,
+          phone: payload.fromPhone,
+          email: contact?.email ?? null,
+          source: 'WhatsApp AI Agent',
+          attribution: {
+            inquiryMessage: `AI Qualified Requirement: ${generated.qualifiedRequirement}`,
+          },
+        },
+        'merge_preserve'
+      ).catch(() => {});
+    }
+
+    if (!this.whatsappDispatch) return;
 
     await this.whatsappDispatch.sendDirectMessage({
       customerId: payload.customerId,

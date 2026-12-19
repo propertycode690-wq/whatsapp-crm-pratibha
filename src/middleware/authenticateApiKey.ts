@@ -63,7 +63,7 @@ export function createAuthenticateApiKey(getPrisma: () => PrismaClient = getPris
         }),
         prisma.integrationLicense.findUnique({
           where: { customerId: keyRecord.customerId },
-          select: { id: true, status: true, expiresAt: true },
+          select: { id: true, status: true },
         }),
       ]);
 
@@ -72,12 +72,8 @@ export function createAuthenticateApiKey(getPrisma: () => PrismaClient = getPris
         return;
       }
 
-      if (
-        !license ||
-        license.status !== 'Active' ||
-        (license.expiresAt && license.expiresAt <= new Date())
-      ) {
-        next(new ForbiddenError('External integration license is inactive, expired, or revoked'));
+      if (!license || license.status !== 'Active') {
+        next(new ForbiddenError('External integration license is inactive or revoked'));
         return;
       }
 

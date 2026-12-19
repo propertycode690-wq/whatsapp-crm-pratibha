@@ -495,6 +495,7 @@ export class ConversationsService {
             lastMessagePreview: dto.body.slice(0, 255),
             lastMessageAt: now,
             unreadCount: 0,
+            aiPaused: true,
           },
         });
       }

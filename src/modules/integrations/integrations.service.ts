@@ -134,8 +134,6 @@ export const assignIntegrationLicenseDtoSchema = z
     customerId: z.string().uuid(),
     softwareName: z.string().trim().min(2).max(128).default('External Software'),
     status: z.enum(['Active', 'Inactive']).default('Active'),
-    maxApiKeys: z.coerce.number().int().min(1).max(50).default(5),
-    expiresAt: z.string().datetime().nullable().optional(),
     notes: z.string().trim().max(255).nullable().optional(),
   })
   .strict();
@@ -289,14 +287,11 @@ export class IntegrationsService {
         isUsable: false,
       };
     }
-    const isExpired = Boolean(license.expiresAt && license.expiresAt <= new Date());
     return {
       ...license,
       assigned: true,
-      isExpired,
       isUsable:
         license.status === 'Active' &&
-        !isExpired &&
         license.customer?.status === 'Active',
     };
   }
@@ -315,15 +310,22 @@ export class IntegrationsService {
       throw new NotFoundError('Target workspace not found');
     }
 
+    const existing = await prisma.integrationLicense.findUnique({
+      where: { customerId: dto.customerId },
+      select: { id: true, status: true },
+    });
+    if (existing?.status === 'Revoked') {
+      throw new BadRequestError(
+        'Revoked integration license cannot be modified through ordinary editing. Use the explicit Activate action if reactivation is intended.'
+      );
+    }
+
     const now = new Date();
-    const expiresAt = dto.expiresAt ? new Date(dto.expiresAt) : null;
     return prisma.integrationLicense.upsert({
       where: { customerId: dto.customerId },
       update: {
         softwareName: dto.softwareName,
         status: dto.status,
-        maxApiKeys: dto.maxApiKeys,
-        expiresAt,
         notes: dto.notes ?? null,
         assignedByUserId: actor.userId,
         ...(dto.status === 'Active' ? { activatedAt: now, revokedAt: null } : { deactivatedAt: now }),
@@ -332,8 +334,6 @@ export class IntegrationsService {
         customerId: dto.customerId,
         softwareName: dto.softwareName,
         status: dto.status,
-        maxApiKeys: dto.maxApiKeys,
-        expiresAt,
         notes: dto.notes ?? null,
         assignedByUserId: actor.userId,
         ...(dto.status === 'Active' ? { activatedAt: now } : { deactivatedAt: now }),

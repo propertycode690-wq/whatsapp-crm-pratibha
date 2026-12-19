@@ -1,0 +1,467 @@
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import type { PrismaClient } from '@prisma/client';
+import request from 'supertest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createApp } from '../../src/app';
+import { ACTIVE_ROLES, DASHBOARD_TIERS } from '../../src/common/constants/roles';
+import { signAccessToken } from '../../src/common/utils/jwt';
+import { parseEnv } from '../../src/config/env';
+import { AiAgentService } from '../../src/modules/ai-agent/aiAgent.service';
+import { AiProviderRegistry } from '../../src/modules/ai-agent/providers/aiProvider.registry';
+import { OpenAiProvider } from '../../src/modules/ai-agent/providers/openAi.provider';
+import { ConversationsService } from '../../src/modules/conversations/conversations.service';
+import type { WhatsAppDispatchService } from '../../src/modules/whatsapp/whatsappDispatch.service';
+
+const CUST_1 = '11111111-1111-4111-8111-111111111111';
+const CUST_2 = '22222222-2222-4222-8222-222222222222';
+const ADMIN_1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const ADMIN_2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+const CONV_1 = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const CONTACT_1 = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+
+const testEnv = parseEnv({
+  NODE_ENV: 'test',
+  LOG_LEVEL: 'silent',
+  API_PREFIX: '/api/v1',
+  CORS_ORIGINS: 'http://localhost:3000',
+  JWT_ACCESS_SECRET: 'test-access-secret-with-at-least-32-characters',
+  JWT_REFRESH_SECRET: 'test-refresh-secret-with-at-least-32-characters',
+  ENCRYPTION_KEY: 'test-encryption-key-with-at-least-32-chars',
+  OPENAI_API_KEY: 'sk-test-openai-key-123456',
+  OPENAI_MODEL: 'gpt-4o-mini',
+});
+
+function buildMinimalFlatePdf(text: string): string {
+  const streamContent = `BT /F1 12 Tf 72 720 Td (${text}) Tj ET`;
+  const compressed = zlib.deflateSync(Buffer.from(streamContent, 'latin1'));
+  const header = '%PDF-1.4\n1 0 obj << /Length ' + compressed.length + ' /Filter /FlateDecode >>\nstream\n';
+  const footer = '\nendstream\nendobj\n%%EOF';
+  return Buffer.concat([Buffer.from(header, 'latin1'), compressed, Buffer.from(footer, 'latin1')]).toString('base64');
+}
+
+function createMockPrisma() {
+  const configs: Array<Record<string, any>> = [
+    {
+      id: 'cfg-1',
+      customerId: CUST_1,
+      agentEnabled: true,
+      automationEnabled: true,
+      selectedProvider: 'chatgpt',
+      autoFallbackEnabled: true,
+      fallbackProvider: null,
+      monthlySpendCapUsd: 50,
+      monthlySpendUsedUsd: 0,
+      systemInstructions: 'Be polite and concise.',
+      settings: { tone: 'Friendly' },
+      updatedAt: new Date(),
+    },
+  ];
+  const knowledgeItems: Array<Record<string, any>> = [];
+  const logs: Array<Record<string, any>> = [];
+  const contacts: Array<Record<string, any>> = [
+    {
+      id: CONTACT_1,
+      customerId: CUST_1,
+      name: 'Riya Sharma',
+      phone: '+919876543210',
+      email: null,
+      deletedAt: null,
+    },
+  ];
+  const conversations: Array<Record<string, any>> = [
+    {
+      id: CONV_1,
+      customerId: CUST_1,
+      contactId: CONTACT_1,
+      channel: 'WhatsApp',
+      status: 'Open',
+      aiPaused: false,
+      optedOut: false,
+      lastInboundAt: new Date(),
+      lastMessageAt: new Date(),
+      contact: contacts[0],
+      deletedAt: null,
+    },
+  ];
+  const messages: Array<Record<string, any>> = [
+    {
+      id: 'msg-1',
+      customerId: CUST_1,
+      conversationId: CONV_1,
+      direction: 'Inbound',
+      senderType: 'Customer',
+      body: 'What is the price of Dental Checkup?',
+      createdAt: new Date(),
+    },
+  ];
+  const leads: Array<Record<string, any>> = [];
+  const users = [
+    { id: ADMIN_1, customerId: CUST_1, role: 'CUSTOMER_ADMIN', status: 'Active', deletedAt: null },
+    { id: ADMIN_2, customerId: CUST_2, role: 'CUSTOMER_ADMIN', status: 'Active', deletedAt: null },
+  ];
+  const customers = [
+    { id: CUST_1, companyName: 'Apex Clinic', status: 'Active' },
+    { id: CUST_2, companyName: 'Other Clinic', status: 'Active' },
+  ];
+
+  let seq = 1;
+  const nextId = (prefix: string) => (prefix === 'kb' ? crypto.randomUUID() : `${prefix}-${seq++}`);
+
+  const prisma: any = {
+    $transaction: async (fn: (tx: any) => Promise<any>) => fn(prisma),
+    user: {
+      findFirst: async ({ where }: any) => users.find((u) => (!where?.id || u.id === where.id)) ?? null,
+    },
+    customer: {
+      findFirst: async ({ where }: any) => customers.find((c) => (!where?.id || c.id === where.id)) ?? null,
+    },
+    aiAgentConfig: {
+      findUnique: async ({ where }: any) => configs.find((c) => c.customerId === where.customerId) ?? null,
+      create: async ({ data }: any) => {
+        const rec = { id: nextId('cfg'), monthlySpendUsedUsd: 0, updatedAt: new Date(), ...data };
+        configs.push(rec);
+        return rec;
+      },
+      update: async ({ where, data }: any) => {
+        const rec = configs.find((c) => c.customerId === where.customerId);
+        if (!rec) throw new Error('Config not found');
+        if (data.monthlySpendUsedUsd?.increment) {
+          rec.monthlySpendUsedUsd = Number(rec.monthlySpendUsedUsd) + Number(data.monthlySpendUsedUsd.increment);
+          const rest = { ...data };
+          delete rest.monthlySpendUsedUsd;
+          Object.assign(rec, rest);
+        } else {
+          Object.assign(rec, data);
+        }
+        rec.updatedAt = new Date();
+        return rec;
+      },
+    },
+    aiKnowledgeItem: {
+      findMany: async ({ where }: any) =>
+        knowledgeItems.filter((k) => k.customerId === where.customerId && k.deletedAt == null),
+      findFirst: async ({ where }: any) =>
+        knowledgeItems.find(
+          (k) =>
+            (!where.id || k.id === where.id) &&
+            (!where.customerId || k.customerId === where.customerId) &&
+            k.deletedAt == null
+        ) ?? null,
+      create: async ({ data }: any) => {
+        const rec = { id: nextId('kb'), deletedAt: null, updatedAt: new Date(), createdAt: new Date(), ...data };
+        knowledgeItems.push(rec);
+        return rec;
+      },
+      update: async ({ where, data }: any) => {
+        const rec = knowledgeItems.find((k) => k.id === where.id);
+        if (!rec) throw new Error('KB item not found');
+        Object.assign(rec, data, { updatedAt: new Date() });
+        return rec;
+      },
+    },
+    aiActivityLog: {
+      findMany: async ({ where }: any) => logs.filter((l) => l.customerId === where.customerId),
+      create: async ({ data }: any) => {
+        const rec = { id: nextId('log'), createdAt: new Date(), ...data };
+        logs.push(rec);
+        return rec;
+      },
+    },
+    conversation: {
+      findFirst: async ({ where }: any) =>
+        conversations.find(
+          (c) =>
+            (!where.id || c.id === where.id) &&
+            (!where.customerId || c.customerId === where.customerId) &&
+            c.deletedAt == null
+        ) ?? null,
+      update: async ({ where, data }: any) => {
+        const rec = conversations.find((c) => c.id === where.id);
+        if (!rec) throw new Error('Conversation not found');
+        Object.assign(rec, data);
+        return rec;
+      },
+    },
+    message: {
+      findMany: async ({ where }: any) =>
+        messages.filter((m) => m.conversationId === where.conversationId && m.customerId === where.customerId),
+      create: async ({ data }: any) => {
+        const rec = { id: nextId('msg'), createdAt: new Date(), ...data };
+        messages.push(rec);
+        return rec;
+      },
+    },
+    contact: {
+      findFirst: async ({ where }: any) =>
+        contacts.find((c) => c.customerId === where.customerId && c.phone === where.phone && c.deletedAt == null) ?? null,
+    },
+    lead: {
+      findFirst: async ({ where }: any) =>
+        leads.find(
+          (l) =>
+            (!where?.customerId || l.customerId === where.customerId) &&
+            (!where?.phoneNormalized || l.phoneNormalized === where.phoneNormalized) &&
+            (!where?.phone || l.phone === where.phone)
+        ) ?? null,
+      create: async ({ data }: any) => {
+        const rec = { id: nextId('lead'), createdAt: new Date(), updatedAt: new Date(), ...data };
+        leads.push(rec);
+        return rec;
+      },
+      update: async ({ where, data }: any) => {
+        const rec = leads.find((l) => l.id === where.id);
+        if (!rec) throw new Error('Lead not found');
+        Object.assign(rec, data, { updatedAt: new Date() });
+        return rec;
+      },
+    },
+    channelAccount: {
+      findFirst: async () => null,
+    },
+  };
+
+  return { prisma: prisma as PrismaClient, configs, knowledgeItems, logs, conversations, messages, leads };
+}
+
+describe('F7 Sales AI Agent Integration', () => {
+  let tokenAdmin1: string;
+  let tokenAdmin2: string;
+
+  beforeEach(() => {
+    tokenAdmin1 = signAccessToken(
+      {
+        sub: ADMIN_1,
+        email: 'admin1@apex.test',
+        role: ACTIVE_ROLES.CUSTOMER_ADMIN,
+        dashboardTier: DASHBOARD_TIERS.CUSTOMER_ADMIN,
+        customerId: CUST_1,
+      },
+      testEnv
+    );
+    tokenAdmin2 = signAccessToken(
+      {
+        sub: ADMIN_2,
+        email: 'admin2@other.test',
+        role: ACTIVE_ROLES.CUSTOMER_ADMIN,
+        dashboardTier: DASHBOARD_TIERS.CUSTOMER_ADMIN,
+        customerId: CUST_2,
+      },
+      testEnv
+    );
+  });
+
+  it('OpenAiProvider sends max_completion_tokens and falls back cleanly if a model rejects it', async () => {
+    const calls: Array<Record<string, any>> = [];
+    const fetchMock = vi.fn(async (_url: any, init: any) => {
+      const body = JSON.parse(init.body);
+      calls.push(body);
+      if (calls.length === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: "Unsupported parameter: 'max_completion_tokens'" } }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          model: 'gpt-4o-mini',
+          choices: [{ message: { content: 'Dental Checkup costs INR 500.' } }],
+          usage: { prompt_tokens: 40, completion_tokens: 10 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const provider = new OpenAiProvider('gpt-4o-mini', fetchMock as any);
+    const res = await provider.generateCompletion({
+      apiKey: 'sk-test',
+      systemPrompt: 'System',
+      messages: [{ role: 'user', content: 'Hi' }],
+      maxTokens: 200,
+    });
+
+    expect(calls[0]).toHaveProperty('max_completion_tokens', 200);
+    expect(calls[0]).not.toHaveProperty('max_tokens');
+    expect(calls[1]).toHaveProperty('max_tokens', 200);
+    expect(res.reply).toBe('Dental Checkup costs INR 500.');
+  });
+
+  it('supports Knowledge CRUD across all 6 categories, PDF upload, and cross-tenant isolation', async () => {
+    const { prisma, knowledgeItems } = createMockPrisma();
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          model: 'gpt-4o-mini',
+          choices: [{ message: { content: 'Test reply OK' } }],
+          usage: { prompt_tokens: 20, completion_tokens: 5 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    const registry = new AiProviderRegistry('gpt-4o-mini', fetchMock as any);
+    const aiAgentService = new AiAgentService(() => prisma, testEnv, registry);
+    const app = createApp({ env: testEnv, getPrisma: () => prisma, aiAgentService });
+
+    for (const type of ['faq', 'product', 'service', 'pricing', 'policy', 'document']) {
+      const createRes = await request(app)
+        .post('/api/v1/ai-agent/knowledge')
+        .set('Authorization', `Bearer ${tokenAdmin1}`)
+        .send({ type, title: `${type} title`, content: `${type} details` });
+      expect(createRes.status).toBe(201);
+      expect(createRes.body.data.type).toBe(type);
+    }
+
+    const targetId = knowledgeItems[0].id;
+    const patchRes = await request(app)
+      .patch(`/api/v1/ai-agent/knowledge/${targetId}`)
+      .set('Authorization', `Bearer ${tokenAdmin1}`)
+      .send({ title: 'Updated FAQ Title', content: 'Updated FAQ content' });
+    expect(patchRes.status).toBe(200);
+    expect(patchRes.body.data.title).toBe('Updated FAQ Title');
+
+    const crossTenantPatch = await request(app)
+      .patch(`/api/v1/ai-agent/knowledge/${targetId}`)
+      .set('Authorization', `Bearer ${tokenAdmin2}`)
+      .send({ title: 'Hijack' });
+    expect(crossTenantPatch.status).toBe(404);
+
+    const pdfBase64 = buildMinimalFlatePdf('Dental Checkup costs INR 500 at Apex Clinic');
+    const pdfRes = await request(app)
+      .post('/api/v1/ai-agent/knowledge/pdf')
+      .set('Authorization', `Bearer ${tokenAdmin1}`)
+      .send({ title: 'Clinic Brochure', type: 'document', pdfBase64 });
+    expect(pdfRes.status).toBe(201);
+    expect(pdfRes.body.data.content).toContain('Dental Checkup costs INR 500');
+
+    const deleteRes = await request(app)
+      .delete(`/api/v1/ai-agent/knowledge/${targetId}`)
+      .set('Authorization', `Bearer ${tokenAdmin1}`);
+    expect(deleteRes.status).toBe(200);
+  });
+
+  it('handles WhatsApp inbound auto-reply, lead capture without duplicates, and human handover', async () => {
+    const { prisma, knowledgeItems, conversations, leads } = createMockPrisma();
+    knowledgeItems.push({
+      id: 'kb-price',
+      customerId: CUST_1,
+      type: 'pricing',
+      title: 'Dental Checkup Price',
+      content: 'Dental Checkup is INR 500.',
+      deletedAt: null,
+      updatedAt: new Date(),
+    });
+
+    const sentOutbound: Array<{ phone: string; body: string }> = [];
+    const dispatchStub = {
+      sendDirectMessage: vi.fn(async (input: any) => {
+        sentOutbound.push({ phone: input.phone, body: input.body });
+        return { messageId: 'out-1', status: 'Sent' };
+      }),
+    } as unknown as WhatsAppDispatchService;
+
+    let replyIndex = 0;
+    const replies = [
+      'Dental Checkup costs INR 500. Would you like to book? [LEAD_QUALIFIED: interest=Dental Checkup]',
+      'Dental Checkup includes full screening for INR 500. [LEAD_QUALIFIED: interest=Dental Checkup]',
+      'Sure, I will connect you with our human team right away. [HANDOVER_NEEDED]',
+    ];
+    const fetchMock = vi.fn(async () => {
+      const content = replies[replyIndex++] ?? 'Hello!';
+      return new Response(
+        JSON.stringify({
+          model: 'gpt-4o-mini',
+          choices: [{ message: { content } }],
+          usage: { prompt_tokens: 50, completion_tokens: 20 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const registry = new AiProviderRegistry('gpt-4o-mini', fetchMock as any);
+    const aiAgentService = new AiAgentService(() => prisma, testEnv, registry, dispatchStub);
+
+    // 1. Qualified lead capture (creates 1 lead, strips tag from WhatsApp text)
+    await aiAgentService.handleInboundWhatsAppMessage({
+      customerId: CUST_1,
+      conversationId: CONV_1,
+      fromPhone: '+919876543210',
+      bodyText: 'What is the price of Dental Checkup? I want to book.',
+      aiPaused: false,
+      optedOut: false,
+    });
+    expect(sentOutbound[0].body).toBe('Dental Checkup costs INR 500. Would you like to book?');
+    expect(leads).toHaveLength(1);
+    expect(leads[0].attributionMeta?.inquiryMessage).toContain('Dental Checkup');
+
+    // 2. Second qualified message updates existing lead rather than creating duplicate
+    await aiAgentService.handleInboundWhatsAppMessage({
+      customerId: CUST_1,
+      conversationId: CONV_1,
+      fromPhone: '+919876543210',
+      bodyText: 'Please tell me more about Dental Checkup',
+      aiPaused: false,
+      optedOut: false,
+    });
+    expect(leads).toHaveLength(1);
+
+    // 3. Handover request sets Conversation.aiPaused = true
+    await aiAgentService.handleInboundWhatsAppMessage({
+      customerId: CUST_1,
+      conversationId: CONV_1,
+      fromPhone: '+919876543210',
+      bodyText: 'Connect me to a human agent',
+      aiPaused: false,
+      optedOut: false,
+    });
+    expect(conversations[0].aiPaused).toBe(true);
+    expect(sentOutbound[2].body).toBe('Sure, I will connect you with our human team right away.');
+
+    // 4. Subsequent message while aiPaused = true is skipped
+    await aiAgentService.handleInboundWhatsAppMessage({
+      customerId: CUST_1,
+      conversationId: CONV_1,
+      fromPhone: '+919876543210',
+      bodyText: 'Hello?',
+      aiPaused: true,
+      optedOut: false,
+    });
+    expect(sentOutbound).toHaveLength(3);
+  });
+
+  it('skips AI auto-reply when agentEnabled is false and pauses AI when human replies in Inbox', async () => {
+    const { prisma, configs, conversations } = createMockPrisma();
+    configs[0].agentEnabled = false;
+
+    const dispatchStub = {
+      sendDirectMessage: vi.fn(),
+    } as unknown as WhatsAppDispatchService;
+    const fetchMock = vi.fn();
+    const registry = new AiProviderRegistry('gpt-4o-mini', fetchMock as any);
+    const aiAgentService = new AiAgentService(() => prisma, testEnv, registry, dispatchStub);
+
+    await aiAgentService.handleInboundWhatsAppMessage({
+      customerId: CUST_1,
+      conversationId: CONV_1,
+      fromPhone: '+919876543210',
+      bodyText: 'Hi there',
+      aiPaused: false,
+      optedOut: false,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect((dispatchStub.sendDirectMessage as any)).not.toHaveBeenCalled();
+
+    // Human agent replies from WhatsApp Inbox -> sets aiPaused = true
+    const conversationsService = new ConversationsService(() => prisma, testEnv);
+    await conversationsService.sendMessage(
+      CONV_1,
+      { type: 'Text', body: 'Hello, this is a human agent helping you.' },
+      {
+        userId: ADMIN_1,
+        role: ACTIVE_ROLES.CUSTOMER_ADMIN,
+        dashboardTier: DASHBOARD_TIERS.CUSTOMER_ADMIN,
+        tenantCustomerId: CUST_1,
+      }
+    );
+    expect(conversations[0].aiPaused).toBe(true);
+  });
+});

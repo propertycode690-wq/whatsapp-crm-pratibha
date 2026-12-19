@@ -137,13 +137,9 @@ export class IngestService {
 
     const license = await prisma.integrationLicense.findUnique({
       where: { customerId },
-      select: { id: true, status: true, expiresAt: true, maxApiKeys: true },
+      select: { id: true, status: true },
     });
-    if (
-      !license ||
-      license.status !== 'Active' ||
-      (license.expiresAt && license.expiresAt <= new Date())
-    ) {
+    if (!license || license.status !== 'Active') {
       throw new ForbiddenError(
         'An active external integration license is required to manage or use API keys'
       );
@@ -157,15 +153,7 @@ export class IngestService {
     dto: z.infer<typeof createWorkspaceApiKeyDtoSchema>
   ) {
     const prisma = this.getPrisma();
-    const { license } = await this.ensureActiveWorkspaceAndLicense(customerId);
-    const activeCount = await prisma.workspaceApiKey.count({
-      where: { customerId, revokedAt: null },
-    });
-    if (activeCount >= license.maxApiKeys) {
-      throw new BadRequestError(
-        `Maximum active API key limit (${license.maxApiKeys}) reached for this workspace`
-      );
-    }
+    await this.ensureActiveWorkspaceAndLicense(customerId);
 
     const rawSecret = `wcrm_live_${crypto.randomBytes(24).toString('hex')}`;
     const keyPrefix = rawSecret.slice(0, 18);

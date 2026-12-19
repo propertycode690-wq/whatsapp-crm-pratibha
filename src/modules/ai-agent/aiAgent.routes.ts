@@ -13,6 +13,8 @@ import {
   createKnowledgeDtoSchema,
   knowledgeIdParamsSchema,
   testAiPromptDtoSchema,
+  updateKnowledgeDtoSchema,
+  uploadPdfKnowledgeDtoSchema,
   upsertAiAgentDtoSchema,
 } from './aiAgent.service';
 
@@ -66,6 +68,35 @@ export function createAiAgentRouter(options: CreateAiAgentRouterOptions = {}): R
       if (!req.user) throw new UnauthorizedError();
       const dto = createKnowledgeDtoSchema.parse(req.body);
       const created = await service.addKnowledge(dto, {
+        userId: req.user.userId,
+        role: req.user.role,
+        tenantCustomerId: req.tenantCustomerId ?? null,
+      });
+      sendSuccess(res, created, 201);
+    })
+  );
+
+  router.patch(
+    '/knowledge/:id',
+    asyncHandler(async (req, res) => {
+      if (!req.user) throw new UnauthorizedError();
+      const { id } = knowledgeIdParamsSchema.parse(req.params);
+      const dto = updateKnowledgeDtoSchema.parse(req.body);
+      const updated = await service.updateKnowledge(id, dto, {
+        userId: req.user.userId,
+        role: req.user.role,
+        tenantCustomerId: req.tenantCustomerId ?? null,
+      });
+      sendSuccess(res, updated);
+    })
+  );
+
+  router.post(
+    '/knowledge/pdf',
+    asyncHandler(async (req, res) => {
+      if (!req.user) throw new UnauthorizedError();
+      const dto = uploadPdfKnowledgeDtoSchema.parse(req.body);
+      const created = await service.uploadPdfKnowledge(dto, {
         userId: req.user.userId,
         role: req.user.role,
         tenantCustomerId: req.tenantCustomerId ?? null,
