@@ -40,14 +40,16 @@ function createTelegramAiMockPrisma() {
       customerId: CUST_1,
       channelType: 'Telegram',
       status: 'connected',
-      accessTokenEncrypted: encryptSecret('123456:tg-secret-token-cust1', testEnv),
+      botTokenEncrypted: encryptSecret('123456:tg-secret-token-cust1', testEnv),
+      accessTokenEncrypted: null,
     },
     {
       id: CHAN_2,
       customerId: CUST_2,
       channelType: 'Telegram',
       status: 'connected',
-      accessTokenEncrypted: encryptSecret('654321:tg-secret-token-cust2', testEnv),
+      botTokenEncrypted: encryptSecret('654321:tg-secret-token-cust2', testEnv),
+      accessTokenEncrypted: null,
     },
   ];
   const aiConfigs = [
@@ -416,5 +418,25 @@ describe('Telegram Bot + F7 Sales AI Agent Integration', () => {
     });
     const updatedMsg = messages.find((m) => m.id === tgMsg.id);
     expect(updatedMsg?.status).toBe('sent');
+
+    // 3. Cross-tenant isolation: Workspace 1 conversation pointing to Workspace 2's channelAccountId fails cleanly
+    conversations[0].channelAccountId = CHAN_2;
+    const crossTenantMsg = await (prisma as any).message.create({
+      data: {
+        customerId: CUST_1,
+        conversationId: conversations[0].id,
+        senderType: 'Agent',
+        origin: 'CRM_API',
+        messageType: 'text',
+        body: 'Should not use Workspace 2 bot',
+        status: 'queued',
+        isInternalNote: false,
+      },
+    });
+    await telegramDispatch.dispatchQueuedMessage(crossTenantMsg.id);
+    const failedCross = messages.find((m) => m.id === crossTenantMsg.id);
+    expect(failedCross?.status).toBe('failed');
+    expect(failedCross?.errorReason).toBe('No connected Telegram bot for this workspace');
+    expect(sentTelegram).toHaveLength(1);
   });
 });

@@ -819,13 +819,13 @@ export class AiAgentService {
               channelType: 'Telegram',
               status: 'connected',
             },
-            select: { accessTokenEncrypted: true },
+            select: { botTokenEncrypted: true },
           })
         : null;
 
-    if (!account?.accessTokenEncrypted) return;
+    if (!account?.botTokenEncrypted) return;
 
-    const botToken = decryptSecret(account.accessTokenEncrypted, this.env);
+    const botToken = decryptSecret(account.botTokenEncrypted, this.env);
     const hasLogTable =
       typeof (prisma as unknown as { aiActivityLog?: { create?: unknown } }).aiActivityLog
         ?.create === 'function';

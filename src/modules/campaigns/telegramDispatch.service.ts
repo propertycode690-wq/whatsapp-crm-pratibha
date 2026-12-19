@@ -560,10 +560,10 @@ export class TelegramDispatchService {
         channelType: 'Telegram',
         status: 'connected',
       },
-      select: { id: true, accessTokenEncrypted: true },
+      select: { id: true, botTokenEncrypted: true },
     });
 
-    if (!account?.accessTokenEncrypted) {
+    if (!account?.botTokenEncrypted) {
       await prisma.message.update({
         where: { id: message.id },
         data: { status: 'failed', errorReason: 'No connected Telegram bot for this workspace' },
@@ -571,7 +571,7 @@ export class TelegramDispatchService {
       return;
     }
 
-    const botToken = decryptSecret(account.accessTokenEncrypted, this.env);
+    const botToken = decryptSecret(account.botTokenEncrypted, this.env);
     try {
       const sent = await this.telegramClient.sendMessage(
         botToken,
