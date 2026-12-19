@@ -162,6 +162,13 @@ function createMockPrisma() {
     },
     aiActivityLog: {
       findMany: async ({ where }: any) => logs.filter((l) => l.customerId === where.customerId),
+      count: async ({ where }: any) =>
+        logs.filter(
+          (l) =>
+            l.customerId === where.customerId &&
+            (!where.activityType || l.activityType === where.activityType) &&
+            (!where.status || l.status === where.status)
+        ).length,
       create: async ({ data }: any) => {
         const rec = { id: nextId('log'), createdAt: new Date(), ...data };
         logs.push(rec);
@@ -463,5 +470,163 @@ describe('F7 Sales AI Agent Integration', () => {
       }
     );
     expect(conversations[0].aiPaused).toBe(true);
+  });
+
+  it('excludes PromptTest and Failed sends from aiRepliesLogged and does not trigger handover on general questions', async () => {
+    const { prisma, configs, conversations, logs } = createMockPrisma();
+    configs[0].systemInstructions = null;
+
+    let failNextDispatch = false;
+    const dispatchStub = {
+      sendDirectMessage: vi.fn(async () => {
+        if (failNextDispatch) throw new Error('Meta 429 rate limit');
+        return { messageId: 'out-ok', status: 'Sent' };
+      }),
+    } as unknown as WhatsAppDispatchService;
+
+    const capturedPrompts: string[] = [];
+    const fetchMock = vi.fn(async (_url: any, init: any) => {
+      const parsed = JSON.parse(init.body);
+      capturedPrompts.push(parsed.messages?.[0]?.content || '');
+      return new Response(
+        JSON.stringify({
+          model: 'gpt-4o-mini',
+          choices: [{ message: { content: 'India is a country in South Asia.' } }],
+          usage: { prompt_tokens: 30, completion_tokens: 10 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const registry = new AiProviderRegistry('gpt-4o-mini', fetchMock as any);
+    const aiAgentService = new AiAgentService(() => prisma, testEnv, registry, dispatchStub);
+    const app = createApp({ env: testEnv, getPrisma: () => prisma, aiAgentService });
+
+    // 1. PromptTest should NOT count toward aiRepliesLogged
+    const testRes = await request(app)
+      .post('/api/v1/ai-agent/test')
+      .set('Authorization', `Bearer ${tokenAdmin1}`)
+      .send({ message: 'Where is India?' });
+    expect(testRes.status).toBe(200);
+
+    // 2. General factual question via WhatsApp should NOT set aiPaused = true and counts 1 AutoReply
+    await aiAgentService.handleInboundWhatsAppMessage({
+      customerId: CUST_1,
+      conversationId: CONV_1,
+      fromPhone: '+919876543210',
+      bodyText: 'Where is India?',
+      aiPaused: false,
+      optedOut: false,
+    });
+    expect(conversations[0].aiPaused).toBe(false);
+    expect(capturedPrompts[1]).toContain('Where is India?');
+
+    // 3. Failed WhatsApp dispatch logs Failed and does NOT increment aiRepliesLogged
+    failNextDispatch = true;
+    await expect(
+      aiAgentService.handleInboundWhatsAppMessage({
+        customerId: CUST_1,
+        conversationId: CONV_1,
+        fromPhone: '+919876543210',
+        bodyText: 'Hello again',
+        aiPaused: false,
+        optedOut: false,
+      })
+    ).rejects.toThrow('Meta 429 rate limit');
+
+    const getRes = await request(app)
+      .get('/api/v1/ai-agent')
+      .set('Authorization', `Bearer ${tokenAdmin1}`);
+    expect(getRes.status).toBe(200);
+    expect(getRes.body.data.config.systemInstructions).toContain('Business Knowledge Base');
+    expect(getRes.body.data.stats.aiRepliesLogged).toBe(1);
+    expect(logs.some((l) => l.activityType === 'AutoReply' && l.status === 'Failed')).toBe(true);
+  });
+
+  it('supports multipart PDF uploads up to 5 MB, rejects >5 MB / invalid / encrypted PDFs, and retrieves PDF knowledge for AI replies', async () => {
+    const { prisma, knowledgeItems } = createMockPrisma();
+    const capturedPrompts: string[] = [];
+    const fetchMock = vi.fn(async (_url: any, init: any) => {
+      const parsed = JSON.parse(init.body);
+      capturedPrompts.push(parsed.messages?.[0]?.content || '');
+      return new Response(
+        JSON.stringify({
+          model: 'gpt-4o-mini',
+          choices: [{ message: { content: 'Answer grounded in PDF.' } }],
+          usage: { prompt_tokens: 40, completion_tokens: 10 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const registry = new AiProviderRegistry('gpt-4o-mini', fetchMock as any);
+    const aiAgentService = new AiAgentService(() => prisma, testEnv, registry);
+    const app = createApp({ env: testEnv, getPrisma: () => prisma, aiAgentService });
+
+    // Build a multi-page text-based PDF > 2 MB (approx 2.6 MB) to prove multipart bypasses the 2 MB JSON cap
+    const page1Text =
+      'Company: Arogya Health Clinic. Product: Home Diabetes Care Kit. Exact Price: INR 1499. Service: Full Body Preventive Checkup. Working Hours: Monday to Saturday 9 AM to 7 PM.';
+    const stream1 = zlib.deflateSync(Buffer.from(`BT /F1 12 Tf 72 720 Td (${page1Text}) Tj ET`, 'latin1'));
+    const paddingStream = Buffer.from(`%${'A'.repeat(2_600_000)}\n`, 'latin1');
+    const largeValidPdf = Buffer.concat([
+      Buffer.from(`%PDF-1.4\n1 0 obj << /Length ${stream1.length} /Filter /FlateDecode >>\nstream\n`, 'latin1'),
+      stream1,
+      Buffer.from('\nendstream\nendobj\n', 'latin1'),
+      paddingStream,
+      Buffer.from('%%EOF', 'latin1'),
+    ]);
+
+    const multipartUpload = await request(app)
+      .post('/api/v1/ai-agent/knowledge/pdf')
+      .set('Authorization', `Bearer ${tokenAdmin1}`)
+      .field('title', 'Clinic Brochure 2026')
+      .field('type', 'document')
+      .attach('file', largeValidPdf, { filename: 'clinic-brochure.pdf', contentType: 'application/pdf' });
+
+    expect(multipartUpload.status).toBe(201);
+    expect(multipartUpload.body.data.content).toContain('Arogya Health Clinic');
+    expect(multipartUpload.body.data.content).toContain('INR 1499');
+
+    // > 5 MB PDF must be rejected cleanly
+    const oversizedPdf = Buffer.concat([Buffer.from('%PDF-1.4\n', 'latin1'), Buffer.alloc(5 * 1024 * 1024 + 1024, 0x41)]);
+    const oversizedRes = await request(app)
+      .post('/api/v1/ai-agent/knowledge/pdf')
+      .set('Authorization', `Bearer ${tokenAdmin1}`)
+      .attach('file', oversizedPdf, { filename: 'huge.pdf', contentType: 'application/pdf' });
+    expect(oversizedRes.status).toBe(400);
+
+    // Encrypted PDF must be rejected and not saved
+    const beforeCount = knowledgeItems.length;
+    const encryptedPdf = Buffer.from('%PDF-1.4\n1 0 obj << /Encrypt 2 0 R >> endobj\n%%EOF', 'latin1');
+    const encryptedRes = await request(app)
+      .post('/api/v1/ai-agent/knowledge/pdf')
+      .set('Authorization', `Bearer ${tokenAdmin1}`)
+      .attach('file', encryptedPdf, { filename: 'locked.pdf', contentType: 'application/pdf' });
+    expect(encryptedRes.status).toBe(400);
+    expect(knowledgeItems.length).toBe(beforeCount);
+
+    // Verify 5 questions retrieve the uploaded PDF content into the AI prompt
+    const questions = [
+      'What is your company name?',
+      'Which diabetes product do you sell?',
+      'What is the exact price of the Home Diabetes Care Kit?',
+      'Which preventive checkup service do you offer?',
+      'What are your working hours?',
+    ];
+    for (const q of questions) {
+      const res = await request(app)
+        .post('/api/v1/ai-agent/test')
+        .set('Authorization', `Bearer ${tokenAdmin1}`)
+        .send({ message: q });
+      expect(res.status).toBe(200);
+    }
+    expect(capturedPrompts).toHaveLength(5);
+    for (const prompt of capturedPrompts) {
+      expect(prompt).toContain('Arogya Health Clinic');
+      expect(prompt).toContain('Home Diabetes Care Kit');
+      expect(prompt).toContain('INR 1499');
+      expect(prompt).toContain('Full Body Preventive Checkup');
+      expect(prompt).toContain('Monday to Saturday 9 AM to 7 PM');
+    }
   });
 });

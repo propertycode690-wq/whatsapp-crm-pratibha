@@ -1,6 +1,6 @@
-import { Router } from 'express';
+import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import { DASHBOARD_TIERS } from '../../common/constants/roles';
-import { UnauthorizedError } from '../../common/errors/AppError';
+import { BadRequestError, UnauthorizedError } from '../../common/errors/AppError';
 import { sendSuccess } from '../../common/responses/apiResponse';
 import { asyncHandler } from '../../common/utils/asyncHandler';
 import { getPrismaClient } from '../../config/database';
@@ -12,11 +12,69 @@ import {
   AiAgentService,
   createKnowledgeDtoSchema,
   knowledgeIdParamsSchema,
+  knowledgeTypeEnum,
   testAiPromptDtoSchema,
   updateKnowledgeDtoSchema,
   uploadPdfKnowledgeDtoSchema,
   upsertAiAgentDtoSchema,
 } from './aiAgent.service';
+
+function parseMultipartPdfPayload(contentType: string, bodyBuffer: Buffer) {
+  const boundaryMatch = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType);
+  const boundary = boundaryMatch?.[1] || boundaryMatch?.[2];
+  if (!boundary) {
+    throw new BadRequestError('Invalid multipart/form-data boundary');
+  }
+
+  const delimiter = Buffer.from(`--${boundary}`, 'latin1');
+  const fields: Record<string, string> = {};
+  let file: { buffer: Buffer; filename?: string; mimeType?: string } | null = null;
+
+  let offset = bodyBuffer.indexOf(delimiter);
+  while (offset !== -1) {
+    const partStart = offset + delimiter.length;
+    if (bodyBuffer.subarray(partStart, partStart + 2).toString('latin1') === '--') break;
+    const headerStart =
+      bodyBuffer.subarray(partStart, partStart + 2).toString('latin1') === '\r\n'
+        ? partStart + 2
+        : partStart;
+    const headerEnd = bodyBuffer.indexOf('\r\n\r\n', headerStart, 'latin1');
+    if (headerEnd === -1) break;
+
+    const headersRaw = bodyBuffer.subarray(headerStart, headerEnd).toString('utf8');
+    const contentStart = headerEnd + 4;
+    const nextBoundary = bodyBuffer.indexOf(delimiter, contentStart);
+    if (nextBoundary === -1) break;
+
+    const contentEnd =
+      bodyBuffer.subarray(nextBoundary - 2, nextBoundary).toString('latin1') === '\r\n'
+        ? nextBoundary - 2
+        : nextBoundary;
+    const partBuffer = bodyBuffer.subarray(contentStart, contentEnd);
+
+    const nameMatch = /name="([^"]+)"/i.exec(headersRaw);
+    const filenameMatch = /filename="([^"]*)"/i.exec(headersRaw);
+    const mimeMatch = /Content-Type:\s*([^\r\n;]+)/i.exec(headersRaw);
+
+    if (filenameMatch) {
+      file = {
+        buffer: partBuffer,
+        filename: filenameMatch[1] || 'document.pdf',
+        mimeType: mimeMatch?.[1]?.trim(),
+      };
+    } else if (nameMatch?.[1]) {
+      fields[nameMatch[1]] = partBuffer.toString('utf8').trim();
+    }
+
+    offset = nextBoundary;
+  }
+
+  if (!file) {
+    throw new BadRequestError('No PDF file provided in multipart upload');
+  }
+
+  return { file, fields };
+}
 
 export interface CreateAiAgentRouterOptions {
   env?: AppEnv;
@@ -93,14 +151,41 @@ export function createAiAgentRouter(options: CreateAiAgentRouterOptions = {}): R
 
   router.post(
     '/knowledge/pdf',
+    express.raw({ type: 'multipart/form-data', limit: '5.5mb' }),
+    (err: unknown, _req: Request, _res: Response, next: NextFunction) => {
+      if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.too.large') {
+        next(new BadRequestError('PDF file exceeds maximum 5 MB size'));
+        return;
+      }
+      next(err);
+    },
     asyncHandler(async (req, res) => {
       if (!req.user) throw new UnauthorizedError();
-      const dto = uploadPdfKnowledgeDtoSchema.parse(req.body);
-      const created = await service.uploadPdfKnowledge(dto, {
+      const actor = {
         userId: req.user.userId,
         role: req.user.role,
         tenantCustomerId: req.tenantCustomerId ?? null,
-      });
+      };
+      const contentType = String(req.headers['content-type'] || '');
+      if (contentType.toLowerCase().includes('multipart/form-data') && Buffer.isBuffer(req.body)) {
+        const { file, fields } = parseMultipartPdfPayload(contentType, req.body);
+        const parsedType = fields.type ? knowledgeTypeEnum.parse(fields.type) : 'document';
+        const created = await service.uploadPdfKnowledgeBuffer(
+          {
+            title: fields.title || file.filename || 'Uploaded PDF',
+            type: parsedType,
+            fileBuffer: file.buffer,
+            mimeType: file.mimeType,
+            fileName: file.filename,
+            customerId: fields.customerId,
+          },
+          actor
+        );
+        sendSuccess(res, created, 201);
+        return;
+      }
+      const dto = uploadPdfKnowledgeDtoSchema.parse(req.body);
+      const created = await service.uploadPdfKnowledge(dto, actor);
       sendSuccess(res, created, 201);
     })
   );

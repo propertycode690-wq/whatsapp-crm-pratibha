@@ -68,6 +68,11 @@ export const testAiPromptDtoSchema = z
   })
   .strict();
 
+export const MAX_PDF_UPLOAD_BYTES = 5 * 1024 * 1024;
+
+const DEFAULT_SYSTEM_INSTRUCTIONS =
+  'Reply politely, concisely, and helpfully in the customer’s language using the Business Knowledge Base for business-specific details.';
+
 export interface AiActorContext {
   userId: string;
   role: ActiveRole;
@@ -99,7 +104,7 @@ export class AiAgentService {
     const prisma = this.getPrisma();
     const customerId = this.resolveCustomerId(undefined, actor);
 
-    const [config, knowledgeItems] = await Promise.all([
+    const [config, knowledgeItems, aiRepliesLogged] = await Promise.all([
       prisma.aiAgentConfig.findUnique({
         where: { customerId },
         select: {
@@ -120,11 +125,21 @@ export class AiAgentService {
         where: { customerId, deletedAt: null },
         orderBy: { createdAt: 'desc' },
       }),
+      typeof (prisma as unknown as { aiActivityLog?: { count?: unknown } }).aiActivityLog?.count ===
+      'function'
+        ? prisma.aiActivityLog.count({
+            where: { customerId, activityType: 'AutoReply', status: 'Success' },
+          })
+        : Promise.resolve(0),
     ]);
 
     return {
       config: config
-        ? { ...config, monthlySpendCapUsd: Number(config.monthlySpendCapUsd) }
+        ? {
+            ...config,
+            monthlySpendCapUsd: Number(config.monthlySpendCapUsd),
+            systemInstructions: config.systemInstructions || DEFAULT_SYSTEM_INSTRUCTIONS,
+          }
         : {
             customerId,
             agentEnabled: false,
@@ -133,10 +148,13 @@ export class AiAgentService {
             autoFallbackEnabled: true,
             fallbackProvider: null,
             monthlySpendCapUsd: 50,
-            systemInstructions: null,
+            systemInstructions: DEFAULT_SYSTEM_INSTRUCTIONS,
             settings: null,
           },
       knowledgeItems,
+      stats: {
+        aiRepliesLogged,
+      },
     };
   }
 
@@ -237,7 +255,10 @@ export class AiAgentService {
   }
 
   private extractTextFromPdfBuffer(buffer: Buffer): string {
-    if (buffer.length > 5 * 1024 * 1024) {
+    if (!buffer || buffer.length === 0) {
+      throw new BadRequestError('Uploaded PDF file is empty');
+    }
+    if (buffer.length > MAX_PDF_UPLOAD_BYTES) {
       throw new BadRequestError('PDF file exceeds maximum 5 MB size');
     }
     const header = buffer.subarray(0, 5).toString('latin1');
@@ -246,6 +267,11 @@ export class AiAgentService {
     }
 
     const raw = buffer.toString('latin1');
+    if (/\/Encrypt\b/.test(raw)) {
+      throw new BadRequestError(
+        'Encrypted or password-protected PDFs are not supported. Please upload an unencrypted text-based PDF.'
+      );
+    }
     const textChunks: string[] = [];
 
     const extractPdfOperators = (source: string) => {
@@ -301,21 +327,60 @@ export class AiAgentService {
     return cleaned.slice(0, 10000);
   }
 
-  async uploadPdfKnowledge(dto: z.infer<typeof uploadPdfKnowledgeDtoSchema>, actor: AiActorContext) {
+  async uploadPdfKnowledgeBuffer(
+    params: {
+      title: string;
+      type?: z.infer<typeof knowledgeTypeEnum>;
+      fileBuffer: Buffer;
+      mimeType?: string;
+      fileName?: string;
+      customerId?: string;
+    },
+    actor: AiActorContext
+  ) {
     const prisma = this.getPrisma();
-    const customerId = this.resolveCustomerId(dto.customerId, actor);
-    const base64Clean = dto.pdfBase64.replace(/^data:application\/pdf;base64,/i, '').trim();
-    const buffer = Buffer.from(base64Clean, 'base64');
-    const extractedContent = this.extractTextFromPdfBuffer(buffer);
+    const customerId = this.resolveCustomerId(params.customerId, actor);
+
+    const mime = String(params.mimeType || '').toLowerCase();
+    const fileName = String(params.fileName || '').toLowerCase();
+    const validMime =
+      !mime ||
+      mime === 'application/pdf' ||
+      mime === 'application/x-pdf' ||
+      (mime === 'application/octet-stream' && fileName.endsWith('.pdf'));
+    if (!validMime) {
+      throw new BadRequestError('Only PDF (.pdf) files are allowed');
+    }
+
+    const extractedContent = this.extractTextFromPdfBuffer(params.fileBuffer);
+    const cleanTitle = String(params.title || params.fileName || 'Uploaded PDF')
+      .replace(/\.pdf$/i, '')
+      .trim()
+      .slice(0, 191);
 
     return prisma.aiKnowledgeItem.create({
       data: {
         customerId,
-        type: dto.type,
-        title: dto.title,
+        type: params.type ?? 'document',
+        title: cleanTitle || 'Uploaded PDF',
         content: extractedContent,
       },
     });
+  }
+
+  async uploadPdfKnowledge(dto: z.infer<typeof uploadPdfKnowledgeDtoSchema>, actor: AiActorContext) {
+    const base64Clean = dto.pdfBase64.replace(/^data:application\/pdf;base64,/i, '').trim();
+    const buffer = Buffer.from(base64Clean, 'base64');
+    return this.uploadPdfKnowledgeBuffer(
+      {
+        title: dto.title,
+        type: dto.type,
+        fileBuffer: buffer,
+        mimeType: 'application/pdf',
+        customerId: dto.customerId,
+      },
+      actor
+    );
   }
 
   async deleteKnowledge(id: string, actor: AiActorContext) {
@@ -381,14 +446,23 @@ export class AiAgentService {
       }),
     ]);
 
-    const queryTokens = params.userMessage
-      .toLowerCase()
+    const queryLower = params.userMessage.toLowerCase();
+    const queryTokens = queryLower
       .split(/[^a-z0-9]+/)
       .filter((t) => t.length >= 2);
+    const categoryBoosts: Record<string, boolean> = {
+      pricing: /\b(price|pricing|cost|fee|fees|rate|rates|charge|charges|plan|plans|rs|inr|usd|\$)\b/.test(queryLower),
+      product: /\b(product|products|item|items|buy|purchase|feature|features|spec|specs)\b/.test(queryLower),
+      service: /\b(service|services|support|consult|consultation|checkup|treatment|package)\b/.test(queryLower),
+      policy: /\b(policy|policies|refund|cancel|cancellation|return|warranty|terms|privacy)\b/.test(queryLower),
+      faq: /\b(faq|hour|hours|timing|timings|open|close|location|address|where|when|how)\b/.test(queryLower),
+    };
     const knowledgeItems = [...allKnowledgeItems]
       .map((item) => {
-        const hay = `${item.type} ${item.title} ${item.content}`.toLowerCase();
-        const score = queryTokens.reduce((acc, tok) => (hay.includes(tok) ? acc + 1 : acc), 0);
+        const typeKey = String(item.type || '').toLowerCase();
+        const hay = `${typeKey} ${item.title} ${item.content}`.toLowerCase();
+        let score = queryTokens.reduce((acc, tok) => (hay.includes(tok) ? acc + 1 : acc), 0);
+        if (categoryBoosts[typeKey]) score += 2;
         return { item, score };
       })
       .sort((a, b) => b.score - a.score)
@@ -456,9 +530,16 @@ export class AiAgentService {
     const systemPrompt = [
       `You are the WhatsApp AI Sales & Customer Support Assistant for ${businessName}.`,
       `Reply Tone: ${replyTone}.`,
-      config?.systemInstructions ||
-        'Reply concisely, politely, and accurately in the customer’s language.',
-      'Strict Grounding Rules:\n- Answer ONLY using the Business Knowledge Base below.\n- NEVER invent prices, discounts, policies, availability, or product details not explicitly stated.\n- If the user asks something not covered in the Knowledge Base or requests human assistance, politely tell them you will connect them with a human team member and append [HANDOVER_NEEDED] at the very end.\n- If the user shows genuine interest in buying, pricing, demo, or availing a product/service, append [LEAD_QUALIFIED: <brief 1-line requirement>] at the very end.',
+      config?.systemInstructions || DEFAULT_SYSTEM_INSTRUCTIONS,
+      [
+        'Response & Grounding Rules:',
+        '- For business-specific questions (products, services, pricing, working hours, policies, FAQs), answer directly and accurately using ONLY the Business Knowledge Base below.',
+        '- NEVER invent or guess business-specific prices, discounts, policies, working hours, availability, or product/service details that are not in the Business Knowledge Base.',
+        '- If a business-specific detail is missing from the Business Knowledge Base, honestly say you do not have that exact business detail yet and politely offer to connect them with a human team member if they would like (do NOT trigger handover automatically for missing info).',
+        '- For general conversational or general factual questions (e.g., greetings or general knowledge like "Where is India?"), answer politely, concisely, and accurately without triggering human handover.',
+        '- ONLY when the customer explicitly asks to speak with a human, agent, manager, or requests a callback/human assistance, confirm that a human team member will assist them and append [HANDOVER_NEEDED] at the very end.',
+        '- If the customer shows genuine interest in buying, pricing, demo, or availing a business product/service, append [LEAD_QUALIFIED: <brief 1-line requirement>] at the very end.',
+      ].join('\n'),
       `\nBusiness Knowledge Base:\n${kbBlock}`,
     ].join('\n\n');
 
@@ -496,9 +577,11 @@ export class AiAgentService {
     });
 
     const rawReply = completion.reply;
-    const handoverNeeded =
-      /\[HANDOVER_NEEDED\]/i.test(rawReply) ||
-      /\b(human|agent|representative|manager|call me|speak to someone)\b/i.test(params.userMessage);
+    const explicitHumanRequest =
+      /\b(human|agent|representative|manager|call me|speak to someone|talk to someone|real person)\b/i.test(
+        params.userMessage
+      );
+    const handoverNeeded = /\[HANDOVER_NEEDED\]/i.test(rawReply) || explicitHumanRequest;
     const leadMatch = /\[LEAD_QUALIFIED:\s*([^\]]+)\]/i.exec(rawReply);
     const qualifiedRequirement = leadMatch?.[1]?.trim() || null;
 
@@ -507,14 +590,17 @@ export class AiAgentService {
       .replace(/\[LEAD_QUALIFIED:[^\]]*\]/gi, '')
       .trim();
 
-    if (typeof (prisma as unknown as { aiActivityLog?: unknown }).aiActivityLog === 'object') {
+    if (
+      !params.conversationId &&
+      typeof (prisma as unknown as { aiActivityLog?: unknown }).aiActivityLog === 'object'
+    ) {
       await prisma.aiActivityLog
         .create({
           data: {
             customerId: params.customerId,
-            conversationId: params.conversationId ?? null,
+            conversationId: null,
             provider: completion.provider,
-            activityType: params.conversationId ? 'AutoReply' : 'PromptTest',
+            activityType: 'PromptTest',
             details: `Model: ${completion.model} | Tokens: ${completion.promptTokens}+${completion.completionTokens}`,
             status: 'Success',
             tokenCostUsd: completion.estimatedCostUsd.toFixed(4),
@@ -528,6 +614,8 @@ export class AiAgentService {
       reply: cleanReply || rawReply,
       provider: completion.provider,
       model: completion.model,
+      promptTokens: completion.promptTokens,
+      completionTokens: completion.completionTokens,
       estimatedCostUsd: completion.estimatedCostUsd,
       handoverNeeded,
       qualifiedRequirement,
@@ -606,13 +694,52 @@ export class AiAgentService {
 
     if (!this.whatsappDispatch) return;
 
-    await this.whatsappDispatch.sendDirectMessage({
-      customerId: payload.customerId,
-      phone: payload.fromPhone,
-      type: 'text',
-      body: generated.reply,
-      pricingCategory: 'Service',
-      note: `AI Auto-Reply (${generated.provider})`,
-    });
+    const hasLogTable =
+      typeof (prisma as unknown as { aiActivityLog?: { create?: unknown } }).aiActivityLog
+        ?.create === 'function';
+
+    try {
+      await this.whatsappDispatch.sendDirectMessage({
+        customerId: payload.customerId,
+        phone: payload.fromPhone,
+        type: 'text',
+        body: generated.reply,
+        pricingCategory: 'Service',
+        note: `AI Auto-Reply (${generated.provider})`,
+      });
+
+      if (hasLogTable) {
+        await prisma.aiActivityLog
+          .create({
+            data: {
+              customerId: payload.customerId,
+              conversationId: payload.conversationId ?? null,
+              provider: generated.provider,
+              activityType: 'AutoReply',
+              details: `Model: ${generated.model} | Tokens: ${generated.promptTokens}+${generated.completionTokens}`,
+              status: 'Success',
+              tokenCostUsd: generated.estimatedCostUsd.toFixed(4),
+            },
+          })
+          .catch(() => {});
+      }
+    } catch (err) {
+      if (hasLogTable) {
+        await prisma.aiActivityLog
+          .create({
+            data: {
+              customerId: payload.customerId,
+              conversationId: payload.conversationId ?? null,
+              provider: generated.provider,
+              activityType: 'AutoReply',
+              details: `Delivery failed (${generated.model}): ${err instanceof Error ? err.message : 'Unknown error'}`,
+              status: 'Failed',
+              tokenCostUsd: generated.estimatedCostUsd.toFixed(4),
+            },
+          })
+          .catch(() => {});
+      }
+      throw err;
+    }
   }
 }
