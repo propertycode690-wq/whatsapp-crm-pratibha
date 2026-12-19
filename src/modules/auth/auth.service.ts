@@ -94,11 +94,17 @@ function sanitizeUser(user: UserWithRelations): SanitizedUser {
 }
 
 export function buildRefreshCookieOptions(env: AppEnv): CookieOptions {
-  const isProd = env.NODE_ENV === 'production';
+  // Cross-origin HTTPS frontends (e.g., Netlify -> Railway) require SameSite=None + Secure
+  // even if NODE_ENV is not set to 'production'.
+  const isHttpsDeployment =
+    env.NODE_ENV === 'production' ||
+    env.APP_PUBLIC_URL.startsWith('https://') ||
+    env.CORS_ORIGINS.some((origin) => origin.startsWith('https://'));
+
   return {
     httpOnly: true,
-    secure: isProd,
-    sameSite: isProd ? 'none' : 'lax',
+    secure: isHttpsDeployment,
+    sameSite: isHttpsDeployment ? 'none' : 'lax',
     path: `${env.API_PREFIX}/auth`,
     maxAge: env.JWT_REFRESH_TTL_DAYS * 24 * 60 * 60 * 1000,
   };

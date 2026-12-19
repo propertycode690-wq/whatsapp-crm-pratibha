@@ -6,7 +6,7 @@ import { ACTIVE_ROLES, DASHBOARD_TIERS } from '../../src/common/constants/roles'
 import { hashToken } from '../../src/common/utils/jwt';
 import { hashPassword, verifyPassword } from '../../src/common/utils/password';
 import { parseEnv } from '../../src/config/env';
-import { AuthService } from '../../src/modules/auth/auth.service';
+import { AuthService, buildRefreshCookieOptions } from '../../src/modules/auth/auth.service';
 
 const testEnv = parseEnv({
   NODE_ENV: 'test',
@@ -345,5 +345,71 @@ describe('Auth Module Integration (/api/v1/auth)', () => {
       .set('Origin', 'https://evil.example.com')
       .set('Access-Control-Request-Method', 'POST');
     expect(blocked.headers['access-control-allow-origin']).toBeUndefined();
+  });
+
+  it('sets SameSite=None and Secure on refresh_token cookie for HTTPS origins even when NODE_ENV=development, and Lax without Secure for localhost', async () => {
+    const httpsCorsDevEnv = parseEnv({
+      NODE_ENV: 'development',
+      LOG_LEVEL: 'silent',
+      API_PREFIX: '/api/v1',
+      APP_PUBLIC_URL: 'http://localhost:4000',
+      CORS_ORIGINS: 'https://whatcrmm.netlify.app',
+      JWT_ACCESS_SECRET: 'test-access-secret-with-at-least-32-characters',
+      JWT_REFRESH_SECRET: 'test-refresh-secret-with-at-least-32-characters',
+    });
+    expect(buildRefreshCookieOptions(httpsCorsDevEnv)).toMatchObject({
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      path: '/api/v1/auth',
+    });
+
+    const httpsPublicDevEnv = parseEnv({
+      NODE_ENV: 'development',
+      LOG_LEVEL: 'silent',
+      API_PREFIX: '/api/v1',
+      APP_PUBLIC_URL: 'https://whatsapp-crm-pratibha-production.up.railway.app',
+      CORS_ORIGINS: 'http://localhost:5173',
+      JWT_ACCESS_SECRET: 'test-access-secret-with-at-least-32-characters',
+      JWT_REFRESH_SECRET: 'test-refresh-secret-with-at-least-32-characters',
+    });
+    expect(buildRefreshCookieOptions(httpsPublicDevEnv)).toMatchObject({
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      path: '/api/v1/auth',
+    });
+
+    const localDevEnv = parseEnv({
+      NODE_ENV: 'development',
+      LOG_LEVEL: 'silent',
+      API_PREFIX: '/api/v1',
+      APP_PUBLIC_URL: 'http://localhost:4000',
+      CORS_ORIGINS: 'http://localhost:5173',
+      JWT_ACCESS_SECRET: 'test-access-secret-with-at-least-32-characters',
+      JWT_REFRESH_SECRET: 'test-refresh-secret-with-at-least-32-characters',
+    });
+    expect(buildRefreshCookieOptions(localDevEnv)).toMatchObject({
+      httpOnly: true,
+      secure: false,
+      sameSite: 'lax',
+      path: '/api/v1/auth',
+    });
+
+    const httpsApp = createApp({
+      env: httpsCorsDevEnv,
+      authService: new AuthService(() => mockStore.prisma, httpsCorsDevEnv),
+    });
+    const loginRes = await request(httpsApp)
+      .post('/api/v1/auth/login')
+      .set('Origin', 'https://whatcrmm.netlify.app')
+      .send({ email: 'admin@acme.com', password: 'AdminPass@123' });
+
+    expect(loginRes.status).toBe(200);
+    const setCookieHeader = loginRes.headers['set-cookie']?.[0] ?? '';
+    expect(setCookieHeader).toContain('refresh_token=');
+    expect(setCookieHeader).toContain('HttpOnly');
+    expect(setCookieHeader).toContain('Secure');
+    expect(setCookieHeader).toContain('SameSite=None');
   });
 });
