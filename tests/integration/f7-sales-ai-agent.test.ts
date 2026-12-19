@@ -32,12 +32,48 @@ const testEnv = parseEnv({
   OPENAI_MODEL: 'gpt-4o-mini',
 });
 
+function buildValidPdfBuffer(text: string, extraCommentBytes = 1200): Buffer {
+  const streamText = `BT /F1 12 Tf 72 720 Td (${text}) Tj ET`;
+  const compressed = zlib.deflateSync(Buffer.from(streamText, 'latin1'));
+  const objects: Buffer[] = [
+    Buffer.from('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n', 'latin1'),
+    Buffer.from('2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n', 'latin1'),
+    Buffer.from(
+      '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n',
+      'latin1'
+    ),
+    Buffer.concat([
+      Buffer.from(`4 0 obj\n<< /Length ${compressed.length} /Filter /FlateDecode >>\nstream\n`, 'latin1'),
+      compressed,
+      Buffer.from('\nendstream\nendobj\n', 'latin1'),
+    ]),
+    Buffer.from('5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n', 'latin1'),
+  ];
+
+  const header = Buffer.from(
+    extraCommentBytes > 0 ? `%PDF-1.4\n%${'A'.repeat(extraCommentBytes)}\n` : '%PDF-1.4\n',
+    'latin1'
+  );
+  const parts: Buffer[] = [header];
+  const offsets: number[] = [0];
+  let cursor = header.length;
+  for (const obj of objects) {
+    offsets.push(cursor);
+    parts.push(obj);
+    cursor += obj.length;
+  }
+  const xrefOffset = cursor;
+  const xrefLines = [
+    `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`,
+    ...offsets.slice(1).map((o) => `${String(o).padStart(10, '0')} 00000 n \n`),
+    `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`,
+  ];
+  parts.push(Buffer.from(xrefLines.join(''), 'latin1'));
+  return Buffer.concat(parts);
+}
+
 function buildMinimalFlatePdf(text: string): string {
-  const streamContent = `BT /F1 12 Tf 72 720 Td (${text}) Tj ET`;
-  const compressed = zlib.deflateSync(Buffer.from(streamContent, 'latin1'));
-  const header = '%PDF-1.4\n1 0 obj << /Length ' + compressed.length + ' /Filter /FlateDecode >>\nstream\n';
-  const footer = '\nendstream\nendobj\n%%EOF';
-  return Buffer.concat([Buffer.from(header, 'latin1'), compressed, Buffer.from(footer, 'latin1')]).toString('base64');
+  return buildValidPdfBuffer(text).toString('base64');
 }
 
 function createMockPrisma() {
@@ -563,18 +599,10 @@ describe('F7 Sales AI Agent Integration', () => {
     const aiAgentService = new AiAgentService(() => prisma, testEnv, registry);
     const app = createApp({ env: testEnv, getPrisma: () => prisma, aiAgentService });
 
-    // Build a multi-page text-based PDF > 2 MB (approx 2.6 MB) to prove multipart bypasses the 2 MB JSON cap
+    // Build a valid text-based PDF > 2 MB (approx 2.6 MB) to prove multipart bypasses the 2 MB JSON cap
     const page1Text =
       'Company: Arogya Health Clinic. Product: Home Diabetes Care Kit. Exact Price: INR 1499. Service: Full Body Preventive Checkup. Working Hours: Monday to Saturday 9 AM to 7 PM.';
-    const stream1 = zlib.deflateSync(Buffer.from(`BT /F1 12 Tf 72 720 Td (${page1Text}) Tj ET`, 'latin1'));
-    const paddingStream = Buffer.from(`%${'A'.repeat(2_600_000)}\n`, 'latin1');
-    const largeValidPdf = Buffer.concat([
-      Buffer.from(`%PDF-1.4\n1 0 obj << /Length ${stream1.length} /Filter /FlateDecode >>\nstream\n`, 'latin1'),
-      stream1,
-      Buffer.from('\nendstream\nendobj\n', 'latin1'),
-      paddingStream,
-      Buffer.from('%%EOF', 'latin1'),
-    ]);
+    const largeValidPdf = buildValidPdfBuffer(page1Text, 2_600_000);
 
     const multipartUpload = await request(app)
       .post('/api/v1/ai-agent/knowledge/pdf')
@@ -586,6 +614,23 @@ describe('F7 Sales AI Agent Integration', () => {
     expect(multipartUpload.status).toBe(201);
     expect(multipartUpload.body.data.content).toContain('Arogya Health Clinic');
     expect(multipartUpload.body.data.content).toContain('INR 1499');
+
+    // Scanned / image-only PDF (valid PDF with < 5 chars of searchable text) must be rejected cleanly
+    const scannedPdf = buildValidPdfBuffer('ok', 4096);
+    const scannedRes = await request(app)
+      .post('/api/v1/ai-agent/knowledge/pdf')
+      .set('Authorization', `Bearer ${tokenAdmin1}`)
+      .attach('file', scannedPdf, { filename: 'scanned.pdf', contentType: 'application/pdf' });
+    expect(scannedRes.status).toBe(400);
+    expect(scannedRes.body.error?.message || '').toContain('scanned/image-only');
+
+    // Malformed PDF must be rejected cleanly
+    const malformedPdf = Buffer.from('%PDF-1.4\nGARBAGE_CORRUPT_BODY', 'latin1');
+    const malformedRes = await request(app)
+      .post('/api/v1/ai-agent/knowledge/pdf')
+      .set('Authorization', `Bearer ${tokenAdmin1}`)
+      .attach('file', malformedPdf, { filename: 'malformed.pdf', contentType: 'application/pdf' });
+    expect(malformedRes.status).toBe(400);
 
     // > 5 MB PDF must be rejected cleanly
     const oversizedPdf = Buffer.concat([Buffer.from('%PDF-1.4\n', 'latin1'), Buffer.alloc(5 * 1024 * 1024 + 1024, 0x41)]);

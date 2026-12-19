@@ -58,7 +58,7 @@ function parseMultipartPdfPayload(contentType: string, bodyBuffer: Buffer) {
 
     if (filenameMatch) {
       file = {
-        buffer: partBuffer,
+        buffer: Buffer.from(partBuffer),
         filename: filenameMatch[1] || 'document.pdf',
         mimeType: mimeMatch?.[1]?.trim(),
       };

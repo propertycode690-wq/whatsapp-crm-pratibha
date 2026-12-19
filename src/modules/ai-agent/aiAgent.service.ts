@@ -1,4 +1,8 @@
-import zlib from 'node:zlib';
+// Import internal module directly to bypass pdf-parse/index.js debug self-test when module.parent is null
+// eslint-disable-next-line @typescript-eslint/no-var-requires
+const pdfParse = require('pdf-parse/lib/pdf-parse') as (
+  dataBuffer: Buffer
+) => Promise<{ text?: string; numpages?: number }>;
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
@@ -254,7 +258,7 @@ export class AiAgentService {
     });
   }
 
-  private extractTextFromPdfBuffer(buffer: Buffer): string {
+  private async extractTextFromPdfBuffer(buffer: Buffer): Promise<string> {
     if (!buffer || buffer.length === 0) {
       throw new BadRequestError('Uploaded PDF file is empty');
     }
@@ -272,50 +276,27 @@ export class AiAgentService {
         'Encrypted or password-protected PDFs are not supported. Please upload an unencrypted text-based PDF.'
       );
     }
-    const textChunks: string[] = [];
 
-    const extractPdfOperators = (source: string) => {
-      const tjMatches = source.matchAll(/\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj/g);
-      for (const m of tjMatches) {
-        if (m[1]) textChunks.push(m[1]);
+    let parsedText = '';
+    try {
+      const parsed = await pdfParse(buffer);
+      parsedText = typeof parsed?.text === 'string' ? parsed.text : '';
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/password|encrypt/i.test(msg)) {
+        throw new BadRequestError(
+          'Encrypted or password-protected PDFs are not supported. Please upload an unencrypted text-based PDF.'
+        );
       }
-      const tjArrayMatches = source.matchAll(/\[([^\]]+)\]\s*TJ/g);
-      for (const arr of tjArrayMatches) {
-        const inner = arr[1] ?? '';
-        for (const str of inner.matchAll(/\(([^()\\]*(?:\\.[^()\\]*)*)\)/g)) {
-          if (str[1]) textChunks.push(str[1]);
-        }
-      }
-    };
-
-    extractPdfOperators(raw);
-
-    const streamMatches = raw.matchAll(/stream[\r\n]+([\s\S]*?)[\r\n]+endstream/g);
-    for (const m of streamMatches) {
-      const streamStr = m[1];
-      if (!streamStr) continue;
-      const streamBuf = Buffer.from(streamStr, 'latin1');
-      try {
-        const inflated = zlib.inflateSync(streamBuf).toString('latin1');
-        extractPdfOperators(inflated);
-      } catch {
-        // Ignore non-FlateDecode or image/font binary streams
-      }
+      throw new BadRequestError(
+        'Could not parse this PDF document. Please ensure it is a valid, uncorrupted PDF.'
+      );
     }
 
-    const cleaned = textChunks
-      .map((s) =>
-        s
-          .replace(/\\n/g, '\n')
-          .replace(/\\r/g, ' ')
-          .replace(/\\t/g, ' ')
-          .replace(/\\\(/g, '(')
-          .replace(/\\\)/g, ')')
-          .replace(/\\\\/g, '\\')
-      )
-      .join(' ')
-      .replace(/[^\x20-\x7E\n]+/g, ' ')
-      .replace(/\s+/g, ' ')
+    const cleaned = parsedText
+      .replace(/\r\n/g, '\n')
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
       .trim();
 
     if (cleaned.length < 5) {
@@ -352,7 +333,7 @@ export class AiAgentService {
       throw new BadRequestError('Only PDF (.pdf) files are allowed');
     }
 
-    const extractedContent = this.extractTextFromPdfBuffer(params.fileBuffer);
+    const extractedContent = await this.extractTextFromPdfBuffer(params.fileBuffer);
     const cleanTitle = String(params.title || params.fileName || 'Uploaded PDF')
       .replace(/\.pdf$/i, '')
       .trim()
