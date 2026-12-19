@@ -7,11 +7,23 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
+import { TelegramBotClient } from '../../common/services/telegramBotClient';
+import { decryptSecret } from '../../common/utils/crypto';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { upsertSharedLeadSafe } from '../leads/sharedLead.utils';
 import type { WhatsAppDispatchService } from '../whatsapp/whatsappDispatch.service';
 import type { InboundMessageHookPayload } from '../webhooks/webhooks.service';
+
+export interface InboundTelegramMessageHookPayload {
+  customerId: string;
+  channelAccountId: string;
+  conversationId: string;
+  chatId: string;
+  bodyText: string;
+  aiPaused: boolean;
+  optedOut: boolean;
+}
 import type { AiChatMessage, AiProviderId } from './providers/aiProvider.interface';
 import { AiProviderRegistry } from './providers/aiProvider.registry';
 
@@ -90,7 +102,8 @@ export class AiAgentService {
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
     private readonly env: AppEnv = getEnv(),
     providerRegistry?: AiProviderRegistry,
-    private readonly whatsappDispatch?: WhatsAppDispatchService
+    private readonly whatsappDispatch?: WhatsAppDispatchService,
+    private readonly telegramClient: TelegramBotClient = new TelegramBotClient()
   ) {
     this.providerRegistry = providerRegistry ?? new AiProviderRegistry(this.env.OPENAI_MODEL);
   }
@@ -635,14 +648,23 @@ export class AiAgentService {
 
     const prisma = this.getPrisma();
 
-    // Pause AI automatically when human handover is triggered
-    if (generated.handoverNeeded && payload.conversationId && typeof prisma.conversation?.update === 'function') {
-      await prisma.conversation
-        .update({
-          where: { id: payload.conversationId },
-          data: { aiPaused: true },
-        })
-        .catch(() => {});
+    // Pause AI automatically when human handover is triggered (scoped by conversationId + customerId)
+    if (generated.handoverNeeded && payload.conversationId) {
+      if (typeof prisma.conversation?.updateMany === 'function') {
+        await prisma.conversation
+          .updateMany({
+            where: { id: payload.conversationId, customerId: payload.customerId },
+            data: { aiPaused: true },
+          })
+          .catch(() => {});
+      } else if (typeof prisma.conversation?.update === 'function') {
+        await prisma.conversation
+          .update({
+            where: { id: payload.conversationId },
+            data: { aiPaused: true },
+          })
+          .catch(() => {});
+      }
     }
 
     // Create/update Lead only when customer shows genuine product/service interest
@@ -714,6 +736,159 @@ export class AiAgentService {
               provider: generated.provider,
               activityType: 'AutoReply',
               details: `Delivery failed (${generated.model}): ${err instanceof Error ? err.message : 'Unknown error'}`,
+              status: 'Failed',
+              tokenCostUsd: generated.estimatedCostUsd.toFixed(4),
+            },
+          })
+          .catch(() => {});
+      }
+      throw err;
+    }
+  }
+
+  async handleInboundTelegramMessage(payload: InboundTelegramMessageHookPayload): Promise<void> {
+    if (payload.aiPaused || payload.optedOut) return;
+
+    const generated = await this.generateReplyForCustomer({
+      customerId: payload.customerId,
+      conversationId: payload.conversationId,
+      userMessage: payload.bodyText,
+    });
+
+    if (!generated.generated) return;
+
+    const prisma = this.getPrisma();
+
+    if (generated.handoverNeeded && payload.conversationId) {
+      if (typeof prisma.conversation?.updateMany === 'function') {
+        await prisma.conversation
+          .updateMany({
+            where: { id: payload.conversationId, customerId: payload.customerId },
+            data: { aiPaused: true },
+          })
+          .catch(() => {});
+      } else if (typeof prisma.conversation?.update === 'function') {
+        await prisma.conversation
+          .update({
+            where: { id: payload.conversationId },
+            data: { aiPaused: true },
+          })
+          .catch(() => {});
+      }
+    }
+
+    if (generated.qualifiedRequirement && typeof prisma.lead?.findFirst === 'function') {
+      const contact =
+        typeof prisma.contact?.findFirst === 'function'
+          ? await prisma.contact
+              .findFirst({
+                where: {
+                  customerId: payload.customerId,
+                  channel: 'Telegram',
+                  phone: { in: [`tg:${payload.chatId}`, payload.chatId] },
+                  deletedAt: null,
+                },
+                select: { name: true, email: true },
+              })
+              .catch(() => null)
+          : null;
+
+      await upsertSharedLeadSafe(
+        prisma,
+        {
+          customerId: payload.customerId,
+          name: contact?.name || `Telegram User (${payload.chatId})`,
+          phone: payload.chatId,
+          email: contact?.email ?? null,
+          source: 'Telegram AI Agent',
+          attribution: {
+            inquiryMessage: `AI Qualified Requirement: ${generated.qualifiedRequirement}`,
+          },
+        },
+        'merge_preserve'
+      ).catch(() => {});
+    }
+
+    const account =
+      typeof (prisma as unknown as { channelAccount?: { findFirst?: unknown } }).channelAccount
+        ?.findFirst === 'function'
+        ? await prisma.channelAccount.findFirst({
+            where: {
+              id: payload.channelAccountId,
+              customerId: payload.customerId,
+              channelType: 'Telegram',
+              status: 'connected',
+            },
+            select: { accessTokenEncrypted: true },
+          })
+        : null;
+
+    if (!account?.accessTokenEncrypted) return;
+
+    const botToken = decryptSecret(account.accessTokenEncrypted, this.env);
+    const hasLogTable =
+      typeof (prisma as unknown as { aiActivityLog?: { create?: unknown } }).aiActivityLog
+        ?.create === 'function';
+
+    try {
+      const sent = await this.telegramClient.sendMessage(botToken, payload.chatId, generated.reply);
+
+      if (
+        typeof (prisma as unknown as { message?: { create?: unknown } }).message?.create ===
+        'function'
+      ) {
+        const now = new Date();
+        await prisma.message
+          .create({
+            data: {
+              customerId: payload.customerId,
+              conversationId: payload.conversationId,
+              senderType: 'AI',
+              origin: 'CRM_API',
+              externalMessageId: `tg-out:${payload.channelAccountId}:${sent.messageId}`,
+              messageType: 'text',
+              body: generated.reply,
+              providerTimestamp: now,
+              status: 'sent',
+            },
+          })
+          .catch(() => {});
+        await prisma.conversation
+          .update({
+            where: { id: payload.conversationId },
+            data: {
+              lastMessagePreview: generated.reply.slice(0, 255),
+              lastMessageAt: now,
+            },
+          })
+          .catch(() => {});
+      }
+
+      if (hasLogTable) {
+        await prisma.aiActivityLog
+          .create({
+            data: {
+              customerId: payload.customerId,
+              conversationId: payload.conversationId ?? null,
+              provider: generated.provider,
+              activityType: 'AutoReply',
+              details: `Telegram (${generated.model}) | Tokens: ${generated.promptTokens}+${generated.completionTokens}`,
+              status: 'Success',
+              tokenCostUsd: generated.estimatedCostUsd.toFixed(4),
+            },
+          })
+          .catch(() => {});
+      }
+    } catch (err) {
+      if (hasLogTable) {
+        await prisma.aiActivityLog
+          .create({
+            data: {
+              customerId: payload.customerId,
+              conversationId: payload.conversationId ?? null,
+              provider: generated.provider,
+              activityType: 'AutoReply',
+              details: `Telegram delivery failed (${generated.model}): ${err instanceof Error ? err.message : 'Unknown error'}`,
               status: 'Failed',
               tokenCostUsd: generated.estimatedCostUsd.toFixed(4),
             },

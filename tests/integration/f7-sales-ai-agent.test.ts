@@ -796,4 +796,93 @@ describe('F7 Sales AI Agent Integration', () => {
     expect(sentOutbound.length).toBe(countBefore + 1);
     expect(sentOutbound[sentOutbound.length - 1].phone).toBe('+919811112222');
   });
+
+  it('enforces strict two-workspace isolation between Arogya Clinic and Sharma General Store', async () => {
+    const { prisma, knowledgeItems, configs } = createMockPrisma();
+    configs.push({
+      id: 'cfg-2',
+      customerId: CUST_2,
+      agentEnabled: true,
+      automationEnabled: true,
+      selectedProvider: 'chatgpt',
+      autoFallbackEnabled: true,
+      fallbackProvider: null,
+      monthlySpendCapUsd: 50,
+      systemInstructions: 'Reply as Sharma General Store assistant.',
+      settings: { tone: 'Friendly' },
+      updatedAt: new Date(),
+    });
+    knowledgeItems.push(
+      {
+        id: crypto.randomUUID(),
+        customerId: CUST_1,
+        type: 'pricing',
+        title: 'Arogya Clinic Consultation',
+        content: 'Consultation fee at Arogya Clinic is ₹500.',
+        deletedAt: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+      {
+        id: crypto.randomUUID(),
+        customerId: CUST_2,
+        type: 'pricing',
+        title: 'Sharma General Store Rice',
+        content: 'Basmati rice at Sharma General Store is ₹60/kg.',
+        deletedAt: null,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }
+    );
+
+    const fetchMock = vi.fn(async (_url: any, init: any) => {
+      const parsed = JSON.parse(init.body);
+      const system = String(parsed.messages?.[0]?.content || '');
+      const reply = system.includes('₹500')
+        ? 'Arogya Clinic consultation costs ₹500.'
+        : system.includes('₹60/kg')
+          ? 'Rice at Sharma General Store costs ₹60/kg.'
+          : 'No matching pricing found.';
+      return new Response(
+        JSON.stringify({
+          model: 'gpt-4o-mini',
+          choices: [{ message: { content: reply } }],
+          usage: { prompt_tokens: 30, completion_tokens: 10 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const registry = new AiProviderRegistry('gpt-4o-mini', fetchMock as any);
+    const aiAgentService = new AiAgentService(() => prisma, testEnv, registry);
+    const app = createApp({ env: testEnv, getPrisma: () => prisma, aiAgentService });
+
+    const clinicTest = await request(app)
+      .post('/api/v1/ai-agent/test')
+      .set('Authorization', `Bearer ${tokenAdmin1}`)
+      .send({ message: 'What is your price?' });
+    expect(clinicTest.status).toBe(200);
+    expect(clinicTest.body.data.reply).toContain('₹500');
+    expect(clinicTest.body.data.reply).not.toContain('₹60/kg');
+
+    const storeTest = await request(app)
+      .post('/api/v1/ai-agent/test')
+      .set('Authorization', `Bearer ${tokenAdmin2}`)
+      .send({ message: 'What is your price?' });
+    expect(storeTest.status).toBe(200);
+    expect(storeTest.body.data.reply).toContain('₹60/kg');
+    expect(storeTest.body.data.reply).not.toContain('₹500');
+
+    // Spoofing another workspaceId in query/body must return 403 Forbidden
+    const spoofGet = await request(app)
+      .get(`/api/v1/ai-agent?customerId=${CUST_2}`)
+      .set('Authorization', `Bearer ${tokenAdmin1}`);
+    expect(spoofGet.status).toBe(403);
+
+    const spoofPost = await request(app)
+      .post('/api/v1/ai-agent/test')
+      .set('Authorization', `Bearer ${tokenAdmin1}`)
+      .send({ customerId: CUST_2, message: 'Leak store rice price' });
+    expect(spoofPost.status).toBe(403);
+  });
 });
