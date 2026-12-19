@@ -518,4 +518,85 @@ export class TelegramDispatchService {
 
     await this.recalculateStats(prisma, campaign.id);
   }
+
+  async dispatchQueuedMessage(messageId: string): Promise<void> {
+    const prisma = this.getPrisma();
+    const message = await prisma.message.findFirst({
+      where: { id: messageId },
+      include: {
+        conversation: {
+          select: {
+            id: true,
+            customerId: true,
+            channel: true,
+            channelAccountId: true,
+            externalContactId: true,
+            optedOut: true,
+          },
+        },
+      },
+    });
+
+    if (!message || !message.conversation || message.conversation.channel !== 'Telegram') {
+      return;
+    }
+    if (message.status === 'sent' || message.isInternalNote) {
+      return;
+    }
+
+    const conv = message.conversation;
+    if (conv.optedOut) {
+      await prisma.message.update({
+        where: { id: message.id },
+        data: { status: 'failed', errorReason: 'Subscriber opted out of Telegram messages' },
+      });
+      return;
+    }
+
+    const account = await prisma.channelAccount.findFirst({
+      where: {
+        ...(conv.channelAccountId ? { id: conv.channelAccountId } : {}),
+        customerId: conv.customerId,
+        channelType: 'Telegram',
+        status: 'connected',
+      },
+      select: { id: true, accessTokenEncrypted: true },
+    });
+
+    if (!account?.accessTokenEncrypted) {
+      await prisma.message.update({
+        where: { id: message.id },
+        data: { status: 'failed', errorReason: 'No connected Telegram bot for this workspace' },
+      });
+      return;
+    }
+
+    const botToken = decryptSecret(account.accessTokenEncrypted, this.env);
+    try {
+      const sent = await this.telegramClient.sendMessage(
+        botToken,
+        conv.externalContactId,
+        message.body
+      );
+      await prisma.message.update({
+        where: { id: message.id },
+        data: {
+          status: 'sent',
+          externalMessageId: `tg-out:${account.id}:${sent.messageId}`,
+          providerTimestamp: new Date(),
+          errorReason: null,
+        },
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Telegram sendMessage failed';
+      await prisma.message.update({
+        where: { id: message.id },
+        data: {
+          status: 'failed',
+          errorReason: reason.slice(0, 500),
+        },
+      });
+      throw err;
+    }
+  }
 }

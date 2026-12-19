@@ -328,6 +328,10 @@ async function processMetaLeadGenJob(leadGen: {
 
 registerQueueHandlers({
   onMessageJob: async (data, meta) => {
+    if (data.channel === 'Telegram') {
+      await telegramDispatch.dispatchQueuedMessage(data.messageId);
+      return;
+    }
     await whatsappDispatch.dispatchQueuedMessage(data.messageId, {
       isFinalAttempt: meta?.isFinalAttempt,
     });

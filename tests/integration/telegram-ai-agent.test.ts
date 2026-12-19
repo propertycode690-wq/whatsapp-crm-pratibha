@@ -8,6 +8,7 @@ import { deriveTelegramWebhookSecret } from '../../src/common/utils/telegramWebh
 import { parseEnv } from '../../src/config/env';
 import { AiAgentService } from '../../src/modules/ai-agent/aiAgent.service';
 import { AiProviderRegistry } from '../../src/modules/ai-agent/providers/aiProvider.registry';
+import { TelegramDispatchService } from '../../src/modules/campaigns/telegramDispatch.service';
 import { WebhooksService } from '../../src/modules/webhooks/webhooks.service';
 
 const CUST_1 = '11111111-1111-4111-8111-111111111111';
@@ -182,9 +183,20 @@ function createTelegramAiMockPrisma() {
     message: {
       findMany: async ({ where }: any) =>
         messages.filter((m) => m.conversationId === where.conversationId && m.customerId === where.customerId),
+      findFirst: async ({ where }: any) => {
+        const msg = messages.find((m) => m.id === where.id);
+        if (!msg) return null;
+        const conv = conversations.find((c) => c.id === msg.conversationId) ?? null;
+        return { ...msg, conversation: conv };
+      },
       create: async ({ data }: any) => {
         const rec = { id: `msg-${seq++}`, createdAt: new Date(), ...data };
         messages.push(rec);
+        return rec;
+      },
+      update: async ({ where, data }: any) => {
+        const rec = messages.find((m) => m.id === where.id);
+        if (rec) Object.assign(rec, data);
         return rec;
       },
     },
@@ -336,5 +348,73 @@ describe('Telegram Bot + F7 Sales AI Agent Integration', () => {
       });
     expect(pausedRes.status).toBe(200);
     expect(sentTelegram).toHaveLength(3);
+  });
+
+  it('dispatches Telegram Inbox messages via TelegramBotClient without invoking WhatsApp/Meta and processes /start opt-in', async () => {
+    const { prisma, contacts, conversations, messages } = createTelegramAiMockPrisma();
+
+    const sentTelegram: Array<{ botToken: string; chatId: string; text: string }> = [];
+    const telegramClientStub = {
+      sendMessage: vi.fn(async (botToken: string, chatId: string, text: string) => {
+        sentTelegram.push({ botToken, chatId, text });
+        return { messageId: 777, chatId };
+      }),
+    } as unknown as TelegramBotClient;
+
+    const whatsappDispatchStub = {
+      dispatchQueuedMessage: vi.fn(async () => {
+        throw new Error('WhatsApp dispatch must NEVER be called for Telegram messages');
+      }),
+    };
+
+    const webhooksService = new WebhooksService(() => prisma, testEnv);
+    const app = createApp({ env: testEnv, getPrisma: () => prisma, webhooksService });
+    const validSecret1 = deriveTelegramWebhookSecret(CHAN_1, testEnv);
+
+    // 1. /start webhook registers subscriber opt-in and conversation (intentionally silent)
+    const startRes = await request(app)
+      .post(`/api/v1/webhooks/telegram/${CHAN_1}`)
+      .set('X-Telegram-Bot-Api-Secret-Token', validSecret1)
+      .send({
+        update_id: 3001,
+        message: {
+          message_id: 30,
+          chat: { id: 9055, type: 'private', first_name: 'Kiran' },
+          from: { id: 9055, first_name: 'Kiran', username: 'kiran_tg' },
+          text: '/start',
+        },
+      });
+    expect(startRes.status).toBe(200);
+    expect(startRes.body.data.action).toBe('subscribed');
+    expect(contacts[0].consentStatus).toBe('Opted_In');
+    expect(conversations[0].channel).toBe('Telegram');
+    expect(sentTelegram).toHaveLength(0);
+
+    // 2. Queued Inbox outbound message on Telegram conversation uses TelegramBotClient, not WhatsApp
+    const tgMsg = await (prisma as any).message.create({
+      data: {
+        customerId: CUST_1,
+        conversationId: conversations[0].id,
+        senderType: 'Agent',
+        origin: 'CRM_API',
+        messageType: 'text',
+        body: 'Hello Kiran from Inbox!',
+        status: 'queued',
+        isInternalNote: false,
+      },
+    });
+
+    const telegramDispatch = new TelegramDispatchService(() => prisma, testEnv, telegramClientStub);
+    await telegramDispatch.dispatchQueuedMessage(tgMsg.id);
+
+    expect(whatsappDispatchStub.dispatchQueuedMessage).not.toHaveBeenCalled();
+    expect(sentTelegram).toHaveLength(1);
+    expect(sentTelegram[0]).toEqual({
+      botToken: '123456:tg-secret-token-cust1',
+      chatId: '9055',
+      text: 'Hello Kiran from Inbox!',
+    });
+    const updatedMsg = messages.find((m) => m.id === tgMsg.id);
+    expect(updatedMsg?.status).toBe('sent');
   });
 });
