@@ -212,6 +212,28 @@ function createMockPrisma() {
       },
     },
     conversation: {
+      findMany: async ({ where, include }: any) =>
+        conversations
+          .filter((c) => (!where?.customerId || c.customerId === where.customerId) && c.deletedAt == null)
+          .map((c) => ({
+            ...c,
+            ...(include?.messages
+              ? {
+                  messages: messages
+                    .filter(
+                      (m) =>
+                        m.conversationId === c.id &&
+                        m.senderType === 'Agent' &&
+                        !m.isInternalNote
+                    )
+                    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+                    .slice(0, 1),
+                }
+              : {}),
+          })),
+      count: async ({ where }: any) =>
+        conversations.filter((c) => (!where?.customerId || c.customerId === where.customerId) && c.deletedAt == null)
+          .length,
       findFirst: async ({ where }: any) =>
         conversations.find(
           (c) =>
@@ -673,5 +695,105 @@ describe('F7 Sales AI Agent Integration', () => {
       expect(prompt).toContain('Full Body Preventive Checkup');
       expect(prompt).toContain('Monday to Saturday 9 AM to 7 PM');
     }
+  });
+
+  it('exposes Waiting for Agent vs Human Handling state and keeps AI active on other conversations', async () => {
+    const { prisma, conversations } = createMockPrisma();
+    const CONV_2 = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    conversations.push({
+      id: CONV_2,
+      customerId: CUST_1,
+      contactId: CONTACT_1,
+      channel: 'WhatsApp',
+      status: 'Open',
+      aiPaused: false,
+      optedOut: false,
+      lastInboundAt: new Date(),
+      lastMessageAt: new Date(),
+      contact: { id: CONTACT_1, customerId: CUST_1, name: 'Other Customer', phone: '+919811112222', email: null, deletedAt: null },
+      deletedAt: null,
+    });
+
+    const sentOutbound: Array<{ phone: string; body: string }> = [];
+    const dispatchStub = {
+      sendDirectMessage: vi.fn(async (input: any) => {
+        sentOutbound.push({ phone: input.phone, body: input.body });
+        return { messageId: 'out-1', status: 'Sent' };
+      }),
+    } as unknown as WhatsAppDispatchService;
+
+    const fetchMock = vi.fn(async (_url: any, init: any) => {
+      const parsed = JSON.parse(init.body);
+      const userPrompt = String(parsed.messages?.[parsed.messages.length - 1]?.content || '');
+      const reply = userPrompt.includes('human')
+        ? 'Connecting you to our team. [HANDOVER_NEEDED]'
+        : 'AI is active and happy to help!';
+      return new Response(
+        JSON.stringify({
+          model: 'gpt-4o-mini',
+          choices: [{ message: { content: reply } }],
+          usage: { prompt_tokens: 30, completion_tokens: 10 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const registry = new AiProviderRegistry('gpt-4o-mini', fetchMock as any);
+    const aiAgentService = new AiAgentService(() => prisma, testEnv, registry, dispatchStub);
+    const conversationsService = new ConversationsService(() => prisma, testEnv);
+    const actor = {
+      userId: ADMIN_1,
+      role: ACTIVE_ROLES.CUSTOMER_ADMIN,
+      dashboardTier: DASHBOARD_TIERS.CUSTOMER_ADMIN,
+      tenantCustomerId: CUST_1,
+    };
+
+    // 1. Customer requests human agent on CONV_1 -> aiPaused = true, lastAgentReplyAt = null (Waiting for Agent)
+    await aiAgentService.handleInboundWhatsAppMessage({
+      customerId: CUST_1,
+      conversationId: CONV_1,
+      fromPhone: '+919876543210',
+      bodyText: 'I want to talk to a human agent',
+      aiPaused: false,
+      optedOut: false,
+    });
+
+    const beforeReplyList = await conversationsService.list({ page: 1, limit: 20 }, actor);
+    const conv1Before = beforeReplyList.items.find((c: any) => c.id === CONV_1);
+    const conv2Before = beforeReplyList.items.find((c: any) => c.id === CONV_2);
+    expect(conv1Before?.aiPaused).toBe(true);
+    expect(conv1Before?.lastAgentReplyAt).toBeNull();
+    expect(conv2Before?.aiPaused).toBe(false);
+
+    // 2. Human agent replies on CONV_1 -> lastAgentReplyAt populated (Human Handling), aiPaused stays true
+    await conversationsService.sendMessage(CONV_1, { type: 'Text', body: 'Hi, agent here to assist you.' }, actor);
+    const afterReplyList = await conversationsService.list({ page: 1, limit: 20 }, actor);
+    const conv1After = afterReplyList.items.find((c: any) => c.id === CONV_1);
+    expect(conv1After?.aiPaused).toBe(true);
+    expect(conv1After?.lastAgentReplyAt).not.toBeNull();
+
+    // 3. Subsequent inbound message on CONV_1 (with aiPaused: true) does NOT trigger AI auto-reply
+    const countBefore = sentOutbound.length;
+    await aiAgentService.handleInboundWhatsAppMessage({
+      customerId: CUST_1,
+      conversationId: CONV_1,
+      fromPhone: '+919876543210',
+      bodyText: 'Are you there?',
+      aiPaused: true,
+      optedOut: false,
+    });
+    expect(sentOutbound.length).toBe(countBefore);
+
+    // 4. Other conversation CONV_2 continues using AI normally
+    await aiAgentService.handleInboundWhatsAppMessage({
+      customerId: CUST_1,
+      conversationId: CONV_2,
+      fromPhone: '+919811112222',
+      bodyText: 'Hello!',
+      aiPaused: false,
+      optedOut: false,
+    });
+    expect(sentOutbound.length).toBe(countBefore + 1);
+    expect(sentOutbound[sentOutbound.length - 1].phone).toBe('+919811112222');
   });
 });

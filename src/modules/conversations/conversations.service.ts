@@ -151,7 +151,7 @@ export class ConversationsService {
     const where = this.buildScopedWhere(query, actor);
     const skip = (query.page - 1) * query.limit;
 
-    const [items, total] = await Promise.all([
+    const [rawItems, total] = await Promise.all([
       prisma.conversation.findMany({
         where,
         skip,
@@ -160,10 +160,26 @@ export class ConversationsService {
         include: {
           lead: { select: { id: true, name: true, phone: true, stage: true } },
           assignedUser: { select: { id: true, name: true, email: true } },
+          messages: {
+            where: { senderType: 'Agent', isInternalNote: false },
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+            select: { createdAt: true },
+          },
         },
       }),
       prisma.conversation.count({ where }),
     ]);
+
+    const items = rawItems.map((conv) => {
+      const { messages: agentMessages, ...rest } = conv as typeof conv & {
+        messages?: Array<{ createdAt: Date }>;
+      };
+      return {
+        ...rest,
+        lastAgentReplyAt: agentMessages?.[0]?.createdAt ?? null,
+      };
+    });
 
     return {
       items,
