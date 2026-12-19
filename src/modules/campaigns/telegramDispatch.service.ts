@@ -194,7 +194,7 @@ export class TelegramDispatchService {
     });
 
     const isCompleted = currentCampaign?.status === 'Running' && remainingPending === 0;
-    await prisma.campaign.update({
+    const updatedCampaign = await prisma.campaign.update({
       where: { id: campaignId },
       data: {
         ...(isCompleted ? { status: 'Completed', completedAt: new Date() } : {}),
@@ -206,6 +206,15 @@ export class TelegramDispatchService {
         },
       },
     });
+    if (updatedCampaign?.customerId) {
+      realtimeEmitter.emitToTenant(updatedCampaign.customerId, 'campaign:updated', {
+        id: updatedCampaign.id,
+        customerId: updatedCampaign.customerId,
+        status: updatedCampaign.status,
+        stats: updatedCampaign.stats,
+        completedAt: updatedCampaign.completedAt ?? null,
+      });
+    }
   }
 
   private async markSubscriberBlocked(

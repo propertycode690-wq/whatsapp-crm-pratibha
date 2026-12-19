@@ -6,6 +6,7 @@ import { TelegramBotClient, TelegramBotError } from '../../src/common/services/t
 import { encryptSecret } from '../../src/common/utils/crypto';
 import { parseEnv } from '../../src/config/env';
 import { CampaignsService } from '../../src/modules/campaigns/campaigns.service';
+import { realtimeEmitter } from '../../src/realtime/socket';
 import {
   TelegramDispatchService,
   TelegramRateLimiterError,
@@ -529,5 +530,53 @@ describe('Telegram Broadcast Worker & Dispatch - Phase 3 & 3.1', () => {
     const rec = mock.campaignRecipients.find((r) => r.campaignId === cFail.id)!;
     expect(rec.status).toBe('Pending');
     expect(rec.errorReason).toBeNull();
+  });
+
+  it('emits tenant-scoped campaign:updated Socket.IO event with Completed status and sent/failed stats', async () => {
+    const emitSpy = vi.spyOn(realtimeEmitter, 'emitToTenant');
+    const telegramClient = {
+      sendMessage: vi.fn(async (_token: string, chatId: string) => {
+        if (chatId === '1002') {
+          throw new Error('Forbidden: bot was blocked by the user');
+        }
+        return { messageId: 901, chatId };
+      }),
+    } as unknown as TelegramBotClient;
+
+    const dispatch = new TelegramDispatchService(() => mock.prisma, testEnv, telegramClient, {
+      redisClient: sharedRedis,
+      maxAttempts: 1,
+    });
+    const svc = new CampaignsService(() => mock.prisma, undefined, { telegramDispatch: dispatch });
+
+    const campaign = await svc.create(
+      {
+        name: 'Telemetry Test',
+        channel: 'Telegram',
+        description: 'Hello!',
+        telegramAudienceMode: 'SELECTED',
+        recipients: [
+          { name: 'Alice', phone: '1001' },
+          { name: 'Bob', phone: '1002' },
+        ],
+      },
+      actorA
+    );
+    await svc.transition(campaign.id, 'send', actorA);
+    await svc.processCampaignDispatch(campaign.id);
+
+    expect(emitSpy).toHaveBeenCalledWith(
+      TENANT_A,
+      'campaign:updated',
+      expect.objectContaining({
+        id: campaign.id,
+        customerId: TENANT_A,
+        status: 'Completed',
+        stats: expect.objectContaining({ sent: 1, delivered: 0, read: 0, failed: 1 }),
+      })
+    );
+    const leakedToB = emitSpy.mock.calls.some(([tenantId]) => tenantId === TENANT_B);
+    expect(leakedToB).toBe(false);
+    emitSpy.mockRestore();
   });
 });

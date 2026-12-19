@@ -1247,12 +1247,20 @@ export class WebhooksService {
                       where: { campaignId: campId, status: 'Failed' },
                     }),
                   ]);
-                  await prisma.campaign
+                  const updatedCampaign = await prisma.campaign
                     .update({
                       where: { id: campId },
                       data: { stats: { sent, delivered, read, failed } },
                     })
-                    .catch(() => {});
+                    .catch(() => null);
+                  if (updatedCampaign) {
+                    realtimeEmitter.emitToTenant(channelAccount.customerId, 'campaign:updated', {
+                      id: campId,
+                      customerId: channelAccount.customerId,
+                      status: updatedCampaign.status,
+                      stats: updatedCampaign.stats ?? { sent, delivered, read, failed },
+                    });
+                  }
                 }
               }
             }

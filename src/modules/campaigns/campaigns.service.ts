@@ -4,6 +4,7 @@ import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import { enqueueCampaignJob } from '../../queues';
+import { realtimeEmitter } from '../../realtime/socket';
 import {
   computeNextQuietHoursEndUtc,
   isValidTimeZone,
@@ -1118,7 +1119,7 @@ export class CampaignsService {
         ? 'Completed'
         : currentCampaign?.status;
 
-    await prisma.campaign.update({
+    const updatedCampaign = await prisma.campaign.update({
       where: { id: campaign.id },
       data: {
         ...(nextStatus ? { status: nextStatus } : {}),
@@ -1130,6 +1131,20 @@ export class CampaignsService {
         },
       },
     });
+    const targetCustomerId = updatedCampaign?.customerId ?? campaign.customerId;
+    if (targetCustomerId) {
+      realtimeEmitter.emitToTenant(targetCustomerId, 'campaign:updated', {
+        id: campaign.id,
+        customerId: targetCustomerId,
+        status: updatedCampaign?.status ?? nextStatus,
+        stats: updatedCampaign?.stats ?? {
+          sent: totalSent || sentCount,
+          delivered: totalDelivered,
+          read: totalRead,
+          failed: totalFailed || failedCount,
+        },
+      });
+    }
   }
 
   async runDueScheduledCampaigns(): Promise<number> {
