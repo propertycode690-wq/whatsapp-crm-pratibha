@@ -111,16 +111,36 @@ export class ContactsService {
     return contact;
   }
 
+  private normalizeAndValidatePhone(raw: string): string {
+    const normalizedPhone = normalizePhoneE164(raw);
+    const digits = normalizedPhone.startsWith('+') ? normalizedPhone.slice(1) : normalizedPhone;
+    if (!normalizedPhone || digits.length < 7 || digits.length > 15) {
+      throw new BadRequestError('Valid E.164 phone number is required');
+    }
+    return normalizedPhone;
+  }
+
   async create(dto: CreateContactDto, actor: ContactActorContext) {
     const prisma = this.getPrisma();
     const customerId = this.resolveCustomerId(dto.customerId, actor);
+    const normalizedPhone = this.normalizeAndValidatePhone(dto.phone);
 
     const existing = await prisma.contact.findFirst({
-      where: { customerId, phone: dto.phone, deletedAt: null },
+      where: { customerId, phone: normalizedPhone, deletedAt: null },
       select: { id: true },
     });
     if (existing) {
       throw new ConflictError('A contact with this phone number already exists in this workspace');
+    }
+
+    if (dto.leadId) {
+      const lead = await prisma.lead.findFirst({
+        where: { id: dto.leadId, customerId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!lead) {
+        throw new BadRequestError('Referenced lead not found in this workspace');
+      }
     }
 
     return prisma.contact.create({
@@ -130,7 +150,7 @@ export class ContactsService {
         assignedTo:
           actor.dashboardTier === DASHBOARD_TIERS.AGENT ? actor.userId : (dto.assignedTo ?? null),
         name: dto.name,
-        phone: dto.phone,
+        phone: normalizedPhone,
         email: dto.email ?? null,
         companyName: dto.companyName ?? null,
         channel: dto.channel,
@@ -146,13 +166,15 @@ export class ContactsService {
   async update(id: string, dto: UpdateContactDto, actor: ContactActorContext) {
     const prisma = this.getPrisma();
     const existing = await this.getById(id, actor);
+    const normalizedPhone =
+      dto.phone !== undefined ? this.normalizeAndValidatePhone(dto.phone) : undefined;
 
     const runInTx = async (tx: typeof prisma) => {
       const updated = await tx.contact.update({
         where: { id },
         data: {
           ...(dto.name !== undefined ? { name: dto.name } : {}),
-          ...(dto.phone !== undefined ? { phone: dto.phone } : {}),
+          ...(normalizedPhone !== undefined ? { phone: normalizedPhone } : {}),
           ...(dto.email !== undefined ? { email: dto.email } : {}),
           ...(dto.companyName !== undefined ? { companyName: dto.companyName } : {}),
           ...(dto.channel !== undefined ? { channel: dto.channel } : {}),

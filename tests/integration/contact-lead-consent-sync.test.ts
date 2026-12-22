@@ -127,6 +127,11 @@ function createConsentSyncMockPrisma() {
             (!where.customerId || c.customerId === where.customerId) &&
             (where.deletedAt === undefined || c.deletedAt === where.deletedAt)
         ),
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        const created = { id: crypto.randomUUID(), deletedAt: null, orders: [], ...data };
+        contacts.push(created);
+        return created;
+      },
       update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
         const c = contacts.find((x) => x.id === where.id)!;
         Object.assign(c, data);
@@ -260,5 +265,81 @@ describe('Contact <-> Lead Consent Status Synchronization', () => {
 
     expect(mock.contacts.find((c) => c.id === 'contact-cross-tenant-link')?.consentStatus).toBe('Opted_In');
     expect(mock.leads.find((l) => l.id === 'lead-cross-tenant')?.consentStatus).toBe('Consent_Pending');
+  });
+
+  it('normalizes E.164 phone numbers, rejects invalid phones, and blocks cross-tenant leadId on create', async () => {
+    const mock = createConsentSyncMockPrisma();
+    const contactsService = new ContactsService(() => mock.prisma);
+
+    await expect(
+      contactsService.create(
+        {
+          name: 'Bad Phone',
+          phone: 'invalid-123',
+          channel: 'WhatsApp',
+          consentStatus: 'Consent_Pending',
+        },
+        actorA
+      )
+    ).rejects.toMatchObject({ statusCode: 400 });
+
+    await expect(
+      contactsService.create(
+        {
+          name: 'Cross Tenant Lead',
+          phone: '+91 98765 11111',
+          channel: 'WhatsApp',
+          consentStatus: 'Consent_Pending',
+          leadId: 'lead-cross-tenant',
+        },
+        actorA
+      )
+    ).rejects.toMatchObject({ statusCode: 400 });
+
+    const created = await contactsService.create(
+      {
+        name: 'Valid Normalized',
+        phone: '+91 98765-22222',
+        channel: 'WhatsApp',
+        consentStatus: 'Opted_In',
+        leadId: 'lead-linked',
+      },
+      actorA
+    );
+    expect(created.phone).toBe('+919876522222');
+    expect(created.leadId).toBe('lead-linked');
+  });
+
+  it('excludes Consent_Pending and Opted_Out contacts in CONTACTS_FILTER campaign creation', async () => {
+    const mock = createConsentSyncMockPrisma();
+    const contactsService = new ContactsService(() => mock.prisma);
+    const campaignsService = new CampaignsService(() => mock.prisma);
+
+    await contactsService.create(
+      { name: 'Opted In One', phone: '+919800000001', channel: 'WhatsApp', consentStatus: 'Opted_In' },
+      actorA
+    );
+    await contactsService.create(
+      { name: 'Pending One', phone: '+919800000002', channel: 'WhatsApp', consentStatus: 'Consent_Pending' },
+      actorA
+    );
+    await contactsService.create(
+      { name: 'Opted Out One', phone: '+919800000003', channel: 'WhatsApp', consentStatus: 'Opted_Out' },
+      actorA
+    );
+
+    const camp = await campaignsService.create(
+      {
+        name: 'Strict OptIn Segment',
+        templateId: TPL_A,
+        channel: 'WhatsApp',
+        type: 'Bulk',
+        audienceSource: 'CONTACTS_FILTER',
+        segment: { source: 'CONTACTS_FILTER' },
+      },
+      actorA
+    );
+    expect(camp.totalRecipients).toBe(1);
+    expect(mock.campaignRecipients.map((r) => r.phone)).toEqual(['+919800000001']);
   });
 });

@@ -950,17 +950,10 @@ export class AutomationsService {
         recipientName: dto.recipientName,
         recipientPhone: dto.recipientPhone,
         status: 'Success',
-        reason: 'Manual test execution triggered',
+        reason: 'Test simulation recorded (no live WhatsApp dispatch)',
         isTest: true,
       },
     });
-
-    enqueueAutomationJob({
-      customerId: automation.customerId,
-      automationId: automation.id,
-      recipientPhone: dto.recipientPhone,
-      recipientName: dto.recipientName,
-    }).catch(() => {});
 
     return execRecord;
   }
@@ -1121,6 +1114,86 @@ export class AutomationsService {
     return { allowed: false, reason: 'Skipped: Missing WhatsApp opt-in consent' };
   }
 
+  private resolveTemplateParameters(params: {
+    variableMappings: unknown;
+    templateBody?: string | null;
+    vars: Record<string, string>;
+  }): string[] {
+    const expectedKeys = params.templateBody
+      ? Array.from(
+          new Set(
+            (params.templateBody.match(/\{\{(\d+)\}\}/g) || []).map((m) =>
+              m.replace(/\D/g, '')
+            )
+          )
+        ).sort((a, b) => Number(a) - Number(b))
+      : [];
+
+    const mappingRecord: Record<
+      string,
+      { source?: string; customValue?: string; fallback?: string }
+    > = {};
+
+    if (Array.isArray(params.variableMappings)) {
+      for (const item of params.variableMappings) {
+        if (item && typeof item === 'object' && 'key' in item) {
+          const k = String((item as { key: unknown }).key ?? '').trim();
+          if (k) {
+            mappingRecord[k] = item as {
+              source?: string;
+              customValue?: string;
+              fallback?: string;
+            };
+          }
+        }
+      }
+    } else if (
+      params.variableMappings &&
+      typeof params.variableMappings === 'object'
+    ) {
+      for (const [k, v] of Object.entries(
+        params.variableMappings as Record<string, unknown>
+      )) {
+        if (v && typeof v === 'object') {
+          mappingRecord[k] = v as {
+            source?: string;
+            customValue?: string;
+            fallback?: string;
+          };
+        }
+      }
+    }
+
+    const mappingKeys = Object.keys(mappingRecord).sort(
+      (a, b) => Number(a) - Number(b)
+    );
+
+    if (mappingKeys.length > 0) {
+      const targetKeys = expectedKeys.length > 0 ? expectedKeys : mappingKeys;
+      return targetKeys.map((k) => {
+        const m = mappingRecord[k];
+        if (!m) {
+          return String(params.vars[k] ?? params.vars.name ?? '');
+        }
+        if (m.source === 'custom') {
+          return String(
+            m.customValue?.trim() || m.fallback || params.vars[k] || ''
+          );
+        }
+        const srcKey = m.source || k;
+        return String(
+          params.vars[srcKey] || params.vars[k] || m.fallback || ''
+        );
+      });
+    }
+
+    const fallbackValues = Object.values(params.vars).map((v) => String(v));
+    if (expectedKeys.length > 0) {
+      return expectedKeys.map((_, idx) => fallbackValues[idx] ?? '');
+    }
+    return fallbackValues;
+  }
+
   async executeAutomationForRecipient(params: {
     automationId: string;
     customerId: string;
@@ -1251,11 +1324,23 @@ export class AutomationsService {
 
     const vars: Record<string, string> = {
       name: params.recipientName,
+      phone: params.recipientPhone,
       ...(params.variables ?? {}),
     };
 
+    const resolvedParams = this.resolveTemplateParameters({
+      variableMappings: automation.variableMappings,
+      templateBody: automation.template?.body,
+      vars,
+    });
+
     const bodyText = automation.template
-      ? renderTemplateText(automation.template.body, vars)
+      ? renderTemplateText(
+          automation.template.body,
+          resolvedParams.length > 0
+            ? Object.fromEntries(resolvedParams.map((v, i) => [String(i + 1), v]))
+            : vars
+        )
       : renderTemplateText(
           automation.description || `Automated update: ${automation.name}`,
           vars
@@ -1266,7 +1351,7 @@ export class AutomationsService {
 
     if (this.whatsappDispatch) {
       const category: PricingCategory = automation.template?.category ?? 'Utility';
-      const templateParams = Object.values(vars).map((val) => ({
+      const templateParams = resolvedParams.map((val) => ({
         type: 'text',
         text: String(val),
       }));
@@ -1796,47 +1881,62 @@ export class AutomationsService {
 
     // Daily birthday check across contacts with dateOfBirth matching today's MM-DD in tenant timezone
     if (typeof (prisma as unknown as { contact?: unknown }).contact === 'object') {
-      const contactsWithDob = await prisma.contact.findMany({
-        where: {
-          deletedAt: null,
-          dateOfBirth: { not: null },
-          consentStatus: 'Opted_In',
-        },
-        select: {
-          id: true,
-          customerId: true,
-          name: true,
-          phone: true,
-          dateOfBirth: true,
-        },
-        take: 500,
-      });
-
       const tzCache = new Map<string, string>();
-      for (const contact of contactsWithDob) {
-        if (!contact.dateOfBirth) continue;
-        let tenantTz = tzCache.get(contact.customerId);
-        if (!tenantTz) {
-          tenantTz = await this.resolveTenantTimeZone(prisma, contact.customerId);
-          tzCache.set(contact.customerId, tenantTz);
-        }
-        const localNow = getLocalPartsInTimeZone(now, tenantTz);
-        const dob = new Date(contact.dateOfBirth);
-        if (dob.getUTCMonth() + 1 !== localNow.month || dob.getUTCDate() !== localNow.day) {
-          continue;
+      const BATCH_SIZE = 250;
+      let cursorId: string | undefined;
+
+      while (true) {
+        const contactsWithDob = await prisma.contact.findMany({
+          where: {
+            deletedAt: null,
+            dateOfBirth: { not: null },
+            consentStatus: 'Opted_In',
+          },
+          select: {
+            id: true,
+            customerId: true,
+            name: true,
+            phone: true,
+            dateOfBirth: true,
+          },
+          orderBy: { id: 'asc' },
+          take: BATCH_SIZE,
+          ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+        });
+
+        if (contactsWithDob.length === 0) break;
+
+        for (const contact of contactsWithDob) {
+          if (!contact.dateOfBirth) continue;
+          let tenantTz = tzCache.get(contact.customerId);
+          if (!tenantTz) {
+            tenantTz = await this.resolveTenantTimeZone(prisma, contact.customerId);
+            tzCache.set(contact.customerId, tenantTz);
+          }
+          const localNow = getLocalPartsInTimeZone(now, tenantTz);
+          const dob = new Date(contact.dateOfBirth);
+          if (dob.getUTCMonth() + 1 !== localNow.month || dob.getUTCDate() !== localNow.day) {
+            continue;
+          }
+
+          const res = await this.fireEventTrigger({
+            customerId: contact.customerId,
+            eventType: 'birthday',
+            recipientName: contact.name,
+            recipientPhone: contact.phone,
+            contactId: contact.id,
+            now,
+            duplicateKey: `birthday:${contact.id}:${localNow.year}`,
+            variables: { name: contact.name },
+          });
+          birthdaysTriggered += res.executed;
         }
 
-        const res = await this.fireEventTrigger({
-          customerId: contact.customerId,
-          eventType: 'birthday',
-          recipientName: contact.name,
-          recipientPhone: contact.phone,
-          contactId: contact.id,
-          now,
-          duplicateKey: `birthday:${contact.id}:${localNow.year}`,
-          variables: { name: contact.name },
-        });
-        birthdaysTriggered += res.executed;
+        const lastId = contactsWithDob[contactsWithDob.length - 1]?.id;
+        if (contactsWithDob.length < BATCH_SIZE || !lastId || lastId === cursorId) {
+          break;
+        }
+        cursorId = lastId;
       }
     }
 

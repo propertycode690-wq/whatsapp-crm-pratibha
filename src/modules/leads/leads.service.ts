@@ -10,6 +10,7 @@ import { buildCsv } from '../../common/utils/csv';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import { realtimeEmitter } from '../../realtime/socket';
+import type { AutomationsService } from '../automations/automations.service';
 import type {
   AssignLeadDto,
   BulkImportLeadsDto,
@@ -41,7 +42,10 @@ const LEAD_INCLUDE = {
 };
 
 export class LeadsService {
-  constructor(private readonly getPrisma: () => PrismaClient = getPrismaClient) {}
+  constructor(
+    private readonly getPrisma: () => PrismaClient = getPrismaClient,
+    private readonly automationsService?: AutomationsService
+  ) {}
 
   private buildAgentOrConditions(actor: LeadActorContext): Prisma.LeadWhereInput[] {
     const conditions: Prisma.LeadWhereInput[] = [{ assignedTo: actor.userId }];
@@ -171,6 +175,18 @@ export class LeadsService {
     if (result.leadCreated) {
       if (result.lead.customerId) {
         realtimeEmitter.emitToTenant(result.lead.customerId, 'lead:created', result.lead);
+        if (this.automationsService) {
+          await this.automationsService
+            .fireEventTrigger({
+              customerId: result.lead.customerId,
+              eventType: 'lead.created',
+              recipientName: result.lead.name,
+              recipientPhone: result.lead.phoneNormalized || result.lead.phone,
+              duplicateKey: `lead.created:${result.lead.id}`,
+              variables: { name: result.lead.name },
+            })
+            .catch(() => {});
+        }
       } else {
         realtimeEmitter.emitToSuperAdmins('lead:created', result.lead);
       }

@@ -8,6 +8,7 @@ import { createLogger } from './config/logger';
 import { disconnectRedis } from './config/redis';
 import { AiAgentService } from './modules/ai-agent/aiAgent.service';
 import { AppointmentsService } from './modules/appointments/appointments.service';
+import { LeadsService } from './modules/leads/leads.service';
 import { AutomationsService } from './modules/automations/automations.service';
 import { CampaignsService } from './modules/campaigns/campaigns.service';
 import { TelegramDispatchService } from './modules/campaigns/telegramDispatch.service';
@@ -49,6 +50,7 @@ const campaignsService = new CampaignsService(getPrismaClient, whatsappDispatch,
   telegramDispatch,
 });
 const appointmentsService = new AppointmentsService(getPrismaClient, automationsService);
+const leadsService = new LeadsService(getPrismaClient, automationsService);
 const paymentsService = new PaymentsService(getPrismaClient, automationsService);
 const integrationsService = new IntegrationsService(
   getPrismaClient,
@@ -364,6 +366,7 @@ const app = createApp({
   automationsService,
   campaignsService,
   appointmentsService,
+  leadsService,
   paymentsService,
   integrationsService,
   googleService,
