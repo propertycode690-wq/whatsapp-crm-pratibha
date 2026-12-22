@@ -88,6 +88,13 @@ function createF1MockPrisma() {
       },
     },
     campaignRecipient: {
+      count: async ({ where }: { where: { campaignId: string; status?: string | { in: string[] } } }) =>
+        campaignRecipients.filter((r) => {
+          if (r.campaignId !== where.campaignId) return false;
+          if (!where.status) return true;
+          if (typeof where.status === 'string') return r.status === where.status;
+          return where.status.in.includes(String(r.status));
+        }).length,
       createMany: async ({ data }: { data: Array<Record<string, unknown>> }) => {
         for (const r of data) {
           campaignRecipients.push({ id: crypto.randomUUID(), ...r });

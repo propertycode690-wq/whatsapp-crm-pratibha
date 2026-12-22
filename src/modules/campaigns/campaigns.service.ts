@@ -494,6 +494,12 @@ export class CampaignsService {
       recipients = filtered.eligible;
     }
 
+    if (recipients.length === 0) {
+      throw new BadRequestError(
+        'No eligible opted-in recipients found for this campaign. Ensure contacts are opted in and not unsubscribed.'
+      );
+    }
+
     return prisma.$transaction(async (tx) => {
       const campaign = await tx.campaign.create({
         data: {
@@ -578,6 +584,15 @@ export class CampaignsService {
         throw new BadRequestError(
           `Cannot ${action} campaign: WhatsApp template status is ${tpl?.status ?? 'missing'} (must be Approved)`
         );
+      }
+    }
+
+    if (action === 'send' || action === 'resume') {
+      const recipientCount = await prisma.campaignRecipient.count({
+        where: { campaignId: campaign.id },
+      });
+      if (recipientCount === 0) {
+        throw new BadRequestError(`Cannot ${action} campaign with 0 recipients`);
       }
     }
 
@@ -1111,24 +1126,45 @@ export class CampaignsService {
 
     const currentCampaign = await prisma.campaign.findUnique({
       where: { id: campaign.id },
-      select: { status: true },
+      select: { status: true, totalRecipients: true },
     });
+
+    const hasRecipients =
+      (currentCampaign?.totalRecipients ?? 0) > 0 ||
+      totalSent + totalDelivered + totalRead + totalFailed + remainingPending > 0;
+
+    const outcome = !hasRecipients
+      ? 'Failed'
+      : remainingPending > 0
+      ? 'Processing'
+      : totalSent === 0 && totalFailed > 0
+      ? 'Failed'
+      : totalSent > 0 && totalFailed > 0
+      ? 'Partially Completed'
+      : 'Completed';
 
     const nextStatus =
       currentCampaign?.status === 'Running' && remainingPending === 0
-        ? 'Completed'
+        ? hasRecipients
+          ? 'Completed'
+          : 'Draft'
         : currentCampaign?.status;
+
+    const nextStats = {
+      sent: totalSent,
+      delivered: totalDelivered,
+      read: totalRead,
+      failed: totalFailed,
+      pending: remainingPending,
+      outcome,
+    };
 
     const updatedCampaign = await prisma.campaign.update({
       where: { id: campaign.id },
       data: {
         ...(nextStatus ? { status: nextStatus } : {}),
-        stats: {
-          sent: totalSent || sentCount,
-          delivered: totalDelivered,
-          read: totalRead,
-          failed: totalFailed || failedCount,
-        },
+        ...(nextStatus === 'Completed' && remainingPending === 0 ? { completedAt: new Date() } : {}),
+        stats: nextStats,
       },
     });
     const targetCustomerId = updatedCampaign?.customerId ?? campaign.customerId;
@@ -1137,12 +1173,7 @@ export class CampaignsService {
         id: campaign.id,
         customerId: targetCustomerId,
         status: updatedCampaign?.status ?? nextStatus,
-        stats: updatedCampaign?.stats ?? {
-          sent: totalSent || sentCount,
-          delivered: totalDelivered,
-          read: totalRead,
-          failed: totalFailed || failedCount,
-        },
+        stats: updatedCampaign?.stats ?? nextStats,
       });
     }
   }

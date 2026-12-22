@@ -1241,7 +1241,7 @@ export class WebhooksService {
                   .catch(() => []);
                 const uniqueCampaignIds = Array.from(new Set(affected.map((a) => a.campaignId)));
                 for (const campId of uniqueCampaignIds) {
-                  const [sent, delivered, read, failed] = await Promise.all([
+                  const [sent, delivered, read, failed, pending] = await Promise.all([
                     prisma.campaignRecipient.count({
                       where: { campaignId: campId, status: { in: ['Sent', 'Delivered', 'Read'] } },
                     }),
@@ -1254,11 +1254,32 @@ export class WebhooksService {
                     prisma.campaignRecipient.count({
                       where: { campaignId: campId, status: 'Failed' },
                     }),
+                    prisma.campaignRecipient.count({
+                      where: { campaignId: campId, status: 'Pending' },
+                    }),
                   ]);
+                  const outcome =
+                    pending > 0
+                      ? 'Processing'
+                      : sent === 0 && failed > 0
+                      ? 'Failed'
+                      : sent > 0 && failed > 0
+                      ? 'Partially Completed'
+                      : sent > 0
+                      ? 'Completed'
+                      : undefined;
+                  const nextStats = {
+                    sent,
+                    delivered,
+                    read,
+                    failed,
+                    pending,
+                    ...(outcome ? { outcome } : {}),
+                  };
                   const updatedCampaign = await prisma.campaign
                     .update({
                       where: { id: campId },
-                      data: { stats: { sent, delivered, read, failed } },
+                      data: { stats: nextStats },
                     })
                     .catch(() => null);
                   if (updatedCampaign) {
@@ -1266,7 +1287,7 @@ export class WebhooksService {
                       id: campId,
                       customerId: channelAccount.customerId,
                       status: updatedCampaign.status,
-                      stats: updatedCampaign.stats ?? { sent, delivered, read, failed },
+                      stats: updatedCampaign.stats ?? nextStats,
                     });
                   }
                 }

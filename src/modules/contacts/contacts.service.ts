@@ -145,21 +145,50 @@ export class ContactsService {
 
   async update(id: string, dto: UpdateContactDto, actor: ContactActorContext) {
     const prisma = this.getPrisma();
-    await this.getById(id, actor);
+    const existing = await this.getById(id, actor);
 
-    return prisma.contact.update({
-      where: { id },
-      data: {
-        ...(dto.name !== undefined ? { name: dto.name } : {}),
-        ...(dto.phone !== undefined ? { phone: dto.phone } : {}),
-        ...(dto.email !== undefined ? { email: dto.email } : {}),
-        ...(dto.companyName !== undefined ? { companyName: dto.companyName } : {}),
-        ...(dto.channel !== undefined ? { channel: dto.channel } : {}),
-        ...(dto.label !== undefined ? { label: dto.label } : {}),
-        ...(dto.consentStatus !== undefined ? { consentStatus: dto.consentStatus } : {}),
-        ...(dto.dateOfBirth !== undefined ? { dateOfBirth: dto.dateOfBirth } : {}),
-      },
-    });
+    const runInTx = async (tx: typeof prisma) => {
+      const updated = await tx.contact.update({
+        where: { id },
+        data: {
+          ...(dto.name !== undefined ? { name: dto.name } : {}),
+          ...(dto.phone !== undefined ? { phone: dto.phone } : {}),
+          ...(dto.email !== undefined ? { email: dto.email } : {}),
+          ...(dto.companyName !== undefined ? { companyName: dto.companyName } : {}),
+          ...(dto.channel !== undefined ? { channel: dto.channel } : {}),
+          ...(dto.label !== undefined ? { label: dto.label } : {}),
+          ...(dto.consentStatus !== undefined ? { consentStatus: dto.consentStatus } : {}),
+          ...(dto.dateOfBirth !== undefined ? { dateOfBirth: dto.dateOfBirth } : {}),
+        },
+      });
+
+      if (dto.consentStatus !== undefined && existing.leadId) {
+        const linkedLead = await tx.lead.findFirst({
+          where: {
+            id: existing.leadId,
+            customerId: existing.customerId,
+            deletedAt: null,
+          },
+          select: { id: true, consentStatus: true },
+        });
+        if (linkedLead && (linkedLead.consentStatus !== 'Opted_Out' || dto.consentStatus === 'Opted_Out')) {
+          await tx.lead.update({
+            where: { id: linkedLead.id },
+            data: {
+              consentStatus: dto.consentStatus,
+              ...(dto.consentStatus === 'Opted_In' ? { consentDate: new Date() } : {}),
+            },
+          });
+        }
+      }
+
+      return updated;
+    };
+
+    if (typeof prisma.$transaction === 'function') {
+      return prisma.$transaction((tx) => runInTx(tx as unknown as typeof prisma));
+    }
+    return runInTx(prisma);
   }
 
   async bulkImport(dto: BulkImportContactsDto, actor: ContactActorContext) {

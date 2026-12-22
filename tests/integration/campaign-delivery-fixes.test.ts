@@ -207,9 +207,10 @@ function createCampaignDeliveryMockPrisma() {
             (!where.status || r.status === where.status) &&
             (!where.externalMessageId || r.externalMessageId === where.externalMessageId)
         ),
-      count: async ({ where }: { where: { campaignId: string; status: string | { in: string[] } } }) =>
+      count: async ({ where }: { where: { campaignId: string; status?: string | { in: string[] } } }) =>
         campaignRecipients.filter((r) => {
           if (r.campaignId !== where.campaignId) return false;
+          if (!where.status) return true;
           if (typeof where.status === 'string') return r.status === where.status;
           return where.status.in.includes(String(r.status));
         }).length,
@@ -370,7 +371,14 @@ describe('WhatsApp Campaign Critical Delivery Fixes (Fixes 1-6)', () => {
     await webhooksService.processMetaWebhook(deliveredPayload);
 
     const updatedCamp = mock.campaigns.find((c) => c.id === camp.id);
-    expect(updatedCamp?.stats).toEqual({ sent: 1, delivered: 1, read: 0, failed: 0 });
+    expect(updatedCamp?.stats).toEqual({
+      sent: 1,
+      delivered: 1,
+      read: 0,
+      failed: 0,
+      pending: 0,
+      outcome: 'Completed',
+    });
   });
 
   it('Fix 4: retries transient Meta 429/5xx errors with bounded backoff and refunds wallet once on permanent failure', async () => {

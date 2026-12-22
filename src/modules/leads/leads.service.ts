@@ -301,26 +301,49 @@ export class LeadsService {
       throw new BadRequestError('Valid phone number is required');
     }
 
-    return prisma.lead.update({
-      where: { id },
-      data: {
-        ...(dto.name !== undefined ? { name: dto.name } : {}),
-        ...(dto.phone !== undefined ? { phone: phoneNormalized, phoneNormalized } : {}),
-        ...(dto.email !== undefined ? { email: dto.email } : {}),
-        ...(dto.companyName !== undefined ? { companyName: dto.companyName } : {}),
-        ...(dto.country !== undefined ? { country: dto.country } : {}),
-        ...(dto.interestedCountry !== undefined ? { interestedCountry: dto.interestedCountry } : {}),
-        ...(dto.source !== undefined ? { source: dto.source } : {}),
-        ...(dto.stage !== undefined ? { stage: dto.stage } : {}),
-        ...(dto.consentStatus !== undefined
-          ? {
-              consentStatus: dto.consentStatus,
-              ...(dto.consentStatus === 'Opted_In' ? { consentDate: new Date() } : {}),
-            }
-          : {}),
-        ...(dto.nextFollowupAt !== undefined ? { nextFollowupAt: dto.nextFollowupAt } : {}),
-      },
-    });
+    const existing = await this.findScopedLead(id, actor);
+
+    const runInTx = async (tx: typeof prisma) => {
+      const updated = await tx.lead.update({
+        where: { id },
+        data: {
+          ...(dto.name !== undefined ? { name: dto.name } : {}),
+          ...(dto.phone !== undefined ? { phone: phoneNormalized, phoneNormalized } : {}),
+          ...(dto.email !== undefined ? { email: dto.email } : {}),
+          ...(dto.companyName !== undefined ? { companyName: dto.companyName } : {}),
+          ...(dto.country !== undefined ? { country: dto.country } : {}),
+          ...(dto.interestedCountry !== undefined ? { interestedCountry: dto.interestedCountry } : {}),
+          ...(dto.source !== undefined ? { source: dto.source } : {}),
+          ...(dto.stage !== undefined ? { stage: dto.stage } : {}),
+          ...(dto.consentStatus !== undefined
+            ? {
+                consentStatus: dto.consentStatus,
+                ...(dto.consentStatus === 'Opted_In' ? { consentDate: new Date() } : {}),
+              }
+            : {}),
+          ...(dto.nextFollowupAt !== undefined ? { nextFollowupAt: dto.nextFollowupAt } : {}),
+        },
+      });
+
+      if (dto.consentStatus !== undefined && existing.customerId) {
+        await tx.contact.updateMany({
+          where: {
+            leadId: existing.id,
+            customerId: existing.customerId,
+            deletedAt: null,
+            ...(dto.consentStatus !== 'Opted_Out' ? { consentStatus: { not: 'Opted_Out' } } : {}),
+          },
+          data: { consentStatus: dto.consentStatus },
+        });
+      }
+
+      return updated;
+    };
+
+    if (typeof prisma.$transaction === 'function') {
+      return prisma.$transaction((tx) => runInTx(tx as unknown as typeof prisma));
+    }
+    return runInTx(prisma);
   }
 
   async claim(id: string, actor: LeadActorContext) {
