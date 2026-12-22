@@ -170,13 +170,14 @@ function createMockPrisma() {
       findFirst: async ({
         where,
       }: {
-        where: { id?: string; customerId?: string; name?: string; language?: string; deletedAt: null };
+        where: { id?: string; customerId?: string; metaTemplateId?: string; name?: string; language?: string; deletedAt?: null };
       }) =>
         templates.find(
           (t) =>
-            t.deletedAt === null &&
+            (where.deletedAt === undefined || t.deletedAt === where.deletedAt) &&
             (!where.id || t.id === where.id) &&
             (!where.customerId || t.customerId === where.customerId) &&
+            (!where.metaTemplateId || t.metaTemplateId === where.metaTemplateId) &&
             (!where.name || t.name === where.name) &&
             (!where.language || t.language === where.language)
         ) ?? null,

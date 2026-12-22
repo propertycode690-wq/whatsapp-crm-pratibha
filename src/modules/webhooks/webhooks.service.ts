@@ -2,11 +2,14 @@ import crypto from 'node:crypto';
 import type { Prisma, PrismaClient, TemplateCategory, TemplateStatus } from '@prisma/client';
 import { z } from 'zod';
 import { BadRequestError, ForbiddenError, NotFoundError, UnauthorizedError } from '../../common/errors/AppError';
+import { MetaGraphClient } from '../../common/services/metaGraphClient';
+import { decryptSecret } from '../../common/utils/crypto';
 import { deriveTelegramWebhookSecret } from '../../common/utils/telegramWebhook';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { enqueueMetaWebhookEventJob } from '../../queues';
 import { realtimeEmitter } from '../../realtime/socket';
+import { upsertMetaTemplatesForCustomer } from '../templates/templates.service';
 
 export interface InboundMessageHookPayload {
   customerId: string;
@@ -323,10 +326,15 @@ export class WebhooksService {
   private onMetaLeadGen?: (payload: MetaLeadGenHookPayload) => Promise<void>;
   private onInstagramComment?: (payload: InstagramCommentHookPayload) => Promise<void>;
 
+  private readonly metaClient: MetaGraphClient;
+
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
-    private readonly env: AppEnv = getEnv()
-  ) {}
+    private readonly env: AppEnv = getEnv(),
+    metaClient?: MetaGraphClient
+  ) {
+    this.metaClient = metaClient ?? new MetaGraphClient(this.env);
+  }
 
   setInboundMessageHandler(
     handler: (payload: InboundMessageHookPayload) => Promise<void>
@@ -1411,7 +1419,7 @@ export class WebhooksService {
         wabaId,
       },
       orderBy: { updatedAt: 'desc' },
-      select: { id: true, customerId: true },
+      select: { id: true, customerId: true, status: true, accessTokenEncrypted: true },
     });
     if (!account) return false;
 
@@ -1459,7 +1467,44 @@ export class WebhooksService {
       });
     }
 
-    if (!template) return false;
+    if (!template) {
+      if (account.status !== 'connected' || !account.accessTokenEncrypted) {
+        return false;
+      }
+      let accessToken: string | null = null;
+      try {
+        accessToken = decryptSecret(account.accessTokenEncrypted, this.env);
+      } catch {
+        accessToken = null;
+      }
+      if (!accessToken) return false;
+
+      let remoteTemplates: Awaited<ReturnType<MetaGraphClient['listWhatsAppTemplates']>>;
+      try {
+        remoteTemplates = await this.metaClient.listWhatsAppTemplates({
+          wabaId,
+          accessToken,
+        });
+      } catch {
+        return false;
+      }
+
+      const matched = remoteTemplates.filter((remote) => {
+        if (metaTemplateId && remote.id === metaTemplateId) return true;
+        if (templateName && remote.name === templateName) {
+          return !templateLanguage || remote.language === templateLanguage;
+        }
+        return false;
+      });
+      if (matched.length === 0) return false;
+
+      const { createdTemplates, updatedTemplates } = await upsertMetaTemplatesForCustomer(
+        prisma,
+        account.customerId,
+        matched
+      );
+      return createdTemplates + updatedTemplates > 0;
+    }
 
     if (field === 'message_template_status_update') {
       const eventName = String(value.event || '').toUpperCase().trim();

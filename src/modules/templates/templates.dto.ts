@@ -14,6 +14,12 @@ export const templateIdParamsSchema = z.object({
   id: z.string().uuid('Valid template ID is required'),
 });
 
+export const syncTemplatesDtoSchema = z
+  .object({
+    customerId: z.string().uuid().optional(),
+  })
+  .optional();
+
 export const createTemplateDtoSchema = z
   .object({
     customerId: z.string().uuid().optional(),

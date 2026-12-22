@@ -1,7 +1,7 @@
 import type { Prisma, PrismaClient, TemplateCategory, TemplateStatus } from '@prisma/client';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
-import { BadRequestError, ConflictError, NotFoundError } from '../../common/errors/AppError';
-import { MetaGraphClient } from '../../common/services/metaGraphClient';
+import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../common/errors/AppError';
+import { MetaGraphClient, type MetaTemplateSummary } from '../../common/services/metaGraphClient';
 import { decryptSecret } from '../../common/utils/crypto';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
@@ -18,11 +18,99 @@ export interface TemplateActorContext {
   tenantCustomerId: string | null;
 }
 
-function mapMetaTemplateStatus(metaStatus: string | undefined): TemplateStatus {
-  const s = (metaStatus || '').toUpperCase();
-  if (s === 'APPROVED') return 'Approved';
-  if (s === 'REJECTED' || s === 'DISABLED') return 'Rejected';
+export function mapMetaTemplateStatus(metaStatus: string | undefined): TemplateStatus {
+  const s = (metaStatus || '').toUpperCase().trim();
+  if (s === 'APPROVED' || s === 'ACTIVE') return 'Approved';
+  if (s === 'REJECTED' || s === 'DISABLED' || s === 'PENDING_DELETION') return 'Rejected';
   return 'Pending';
+}
+
+export async function upsertMetaTemplatesForCustomer(
+  prisma: PrismaClient,
+  customerId: string,
+  remoteTemplates: MetaTemplateSummary[]
+): Promise<{ createdTemplates: number; updatedTemplates: number }> {
+  let createdTemplates = 0;
+  let updatedTemplates = 0;
+
+  for (const remote of remoteTemplates) {
+    const status = mapMetaTemplateStatus(remote.status);
+    const category = mapMetaTemplateCategory(remote.category);
+    const components = Array.isArray(remote.components) ? remote.components : [];
+    const headerComp = components.find((c) => c.type?.toUpperCase() === 'HEADER');
+    const bodyComp = components.find((c) => c.type?.toUpperCase() === 'BODY');
+    const footerComp = components.find((c) => c.type?.toUpperCase() === 'FOOTER');
+    const buttonsComp = components.find((c) => c.type?.toUpperCase() === 'BUTTONS');
+
+    const bodyText = bodyComp?.text || `Template: ${remote.name}`;
+    const headerJson = headerComp
+      ? ({ format: headerComp.format || 'TEXT', text: headerComp.text || '' } as Prisma.InputJsonValue)
+      : undefined;
+    const buttonsJson = Array.isArray(buttonsComp?.buttons)
+      ? (buttonsComp.buttons as Prisma.InputJsonValue)
+      : undefined;
+    const rejectionReason =
+      remote.rejected_reason && remote.rejected_reason.toUpperCase() !== 'NONE'
+        ? remote.rejected_reason
+        : null;
+
+    let existing = await prisma.whatsAppTemplate.findFirst({
+      where: {
+        customerId,
+        name: remote.name,
+        language: remote.language,
+      },
+      select: { id: true },
+    });
+
+    if (!existing && remote.id) {
+      existing = await prisma.whatsAppTemplate.findFirst({
+        where: {
+          customerId,
+          metaTemplateId: remote.id,
+        },
+        select: { id: true },
+      });
+    }
+
+    if (existing) {
+      await prisma.whatsAppTemplate.update({
+        where: { id: existing.id },
+        data: {
+          metaTemplateId: remote.id,
+          category,
+          status,
+          ...(headerJson !== undefined ? { header: headerJson } : {}),
+          body: bodyText,
+          footer: footerComp?.text ?? null,
+          ...(buttonsJson !== undefined ? { buttons: buttonsJson } : {}),
+          rejectionReason,
+          deletedAt: null,
+        },
+      });
+      updatedTemplates += 1;
+    } else {
+      await prisma.whatsAppTemplate.create({
+        data: {
+          customerId,
+          metaTemplateId: remote.id,
+          name: remote.name,
+          title: formatTemplateTitle(remote.name),
+          category,
+          language: remote.language,
+          status,
+          ...(headerJson !== undefined ? { header: headerJson } : {}),
+          body: bodyText,
+          footer: footerComp?.text ?? null,
+          ...(buttonsJson !== undefined ? { buttons: buttonsJson } : {}),
+          rejectionReason,
+        },
+      });
+      createdTemplates += 1;
+    }
+  }
+
+  return { createdTemplates, updatedTemplates };
 }
 
 function mapMetaTemplateCategory(metaCat: string | undefined): TemplateCategory {
@@ -50,6 +138,13 @@ export class TemplatesService {
   }
 
   private resolveCustomerId(dtoCustomerId: string | undefined, actor: TemplateActorContext): string {
+    if (
+      dtoCustomerId &&
+      actor.role !== ACTIVE_ROLES.SUPER_ADMIN &&
+      dtoCustomerId !== actor.tenantCustomerId
+    ) {
+      throw new ForbiddenError('Cannot access templates for another workspace');
+    }
     const customerId =
       actor.role === ACTIVE_ROLES.SUPER_ADMIN
         ? (dtoCustomerId ?? actor.tenantCustomerId)
@@ -62,9 +157,24 @@ export class TemplatesService {
 
   async list(query: ListTemplatesQuery, actor: TemplateActorContext) {
     const prisma = this.getPrisma();
+    if (
+      query.customerId &&
+      actor.role !== ACTIVE_ROLES.SUPER_ADMIN &&
+      query.customerId !== actor.tenantCustomerId
+    ) {
+      throw new ForbiddenError('Cannot access templates for another workspace');
+    }
+    const scopedCustomerId =
+      actor.role === ACTIVE_ROLES.SUPER_ADMIN
+        ? (query.customerId ?? actor.tenantCustomerId ?? undefined)
+        : actor.tenantCustomerId;
+    if (actor.role !== ACTIVE_ROLES.SUPER_ADMIN && !scopedCustomerId) {
+      throw new BadRequestError('customerId is required');
+    }
+
     const where: Prisma.WhatsAppTemplateWhereInput = {
       deletedAt: null,
-      ...(actor.tenantCustomerId ? { customerId: actor.tenantCustomerId } : {}),
+      ...(scopedCustomerId ? { customerId: scopedCustomerId } : {}),
       ...(query.category ? { category: query.category } : {}),
       ...(query.status ? { status: query.status } : {}),
       ...(query.search
@@ -221,9 +331,9 @@ export class TemplatesService {
     });
   }
 
-  async syncFromMeta(actor: TemplateActorContext) {
+  async syncFromMeta(actor: TemplateActorContext, requestedCustomerId?: string) {
     const prisma = this.getPrisma();
-    const customerId = this.resolveCustomerId(undefined, actor);
+    const customerId = this.resolveCustomerId(requestedCustomerId, actor);
 
     const channel = await prisma.channelAccount.findFirst({
       where: { customerId, channelType: 'WhatsApp', status: 'connected' },
@@ -251,71 +361,11 @@ export class TemplatesService {
       accessToken,
     });
 
-    let createdTemplates = 0;
-    let updatedTemplates = 0;
-
-    for (const remote of remoteTemplates) {
-      const status = mapMetaTemplateStatus(remote.status);
-      const category = mapMetaTemplateCategory(remote.category);
-      const components = Array.isArray(remote.components) ? remote.components : [];
-      const headerComp = components.find((c) => c.type?.toUpperCase() === 'HEADER');
-      const bodyComp = components.find((c) => c.type?.toUpperCase() === 'BODY');
-      const footerComp = components.find((c) => c.type?.toUpperCase() === 'FOOTER');
-      const buttonsComp = components.find((c) => c.type?.toUpperCase() === 'BUTTONS');
-
-      const bodyText = bodyComp?.text || `Template: ${remote.name}`;
-      const headerJson = headerComp
-        ? ({ format: headerComp.format || 'TEXT', text: headerComp.text || '' } as Prisma.InputJsonValue)
-        : undefined;
-      const buttonsJson = Array.isArray(buttonsComp?.buttons)
-        ? (buttonsComp.buttons as Prisma.InputJsonValue)
-        : undefined;
-
-      const existing = await prisma.whatsAppTemplate.findFirst({
-        where: {
-          customerId,
-          name: remote.name,
-          language: remote.language,
-        },
-        select: { id: true },
-      });
-
-      if (existing) {
-        await prisma.whatsAppTemplate.update({
-          where: { id: existing.id },
-          data: {
-            metaTemplateId: remote.id,
-            category,
-            status,
-            ...(headerJson !== undefined ? { header: headerJson } : {}),
-            body: bodyText,
-            footer: footerComp?.text ?? null,
-            ...(buttonsJson !== undefined ? { buttons: buttonsJson } : {}),
-            rejectionReason: remote.rejected_reason ?? null,
-            deletedAt: null,
-          },
-        });
-        updatedTemplates += 1;
-      } else {
-        await prisma.whatsAppTemplate.create({
-          data: {
-            customerId,
-            metaTemplateId: remote.id,
-            name: remote.name,
-            title: formatTemplateTitle(remote.name),
-            category,
-            language: remote.language,
-            status,
-            ...(headerJson !== undefined ? { header: headerJson } : {}),
-            body: bodyText,
-            footer: footerComp?.text ?? null,
-            ...(buttonsJson !== undefined ? { buttons: buttonsJson } : {}),
-            rejectionReason: remote.rejected_reason ?? null,
-          },
-        });
-        createdTemplates += 1;
-      }
-    }
+    const { createdTemplates, updatedTemplates } = await upsertMetaTemplatesForCustomer(
+      prisma,
+      customerId,
+      remoteTemplates
+    );
 
     return {
       syncedFromMeta: remoteTemplates.length,

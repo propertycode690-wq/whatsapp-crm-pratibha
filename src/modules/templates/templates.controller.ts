@@ -4,6 +4,7 @@ import { sendSuccess } from '../../common/responses/apiResponse';
 import {
   createTemplateDtoSchema,
   listTemplatesQuerySchema,
+  syncTemplatesDtoSchema,
   templateIdParamsSchema,
   updateTemplateDtoSchema,
 } from './templates.dto';
@@ -54,7 +55,10 @@ export class TemplatesController {
 
   syncFromMeta = async (req: Request, res: Response): Promise<void> => {
     const actor = getTemplateActor(req);
-    const result = await this.templatesService.syncFromMeta(actor);
+    const parsedBody = syncTemplatesDtoSchema.parse(req.body);
+    const parsedQuery = syncTemplatesDtoSchema.parse(req.query);
+    const requestedCustomerId = parsedBody?.customerId ?? parsedQuery?.customerId;
+    const result = await this.templatesService.syncFromMeta(actor, requestedCustomerId);
     sendSuccess(res, result);
   };
 

@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
 import request from 'supertest';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/app';
+import { MetaGraphClient } from '../../src/common/services/metaGraphClient';
+import { encryptSecret } from '../../src/common/utils/crypto';
 import { parseEnv } from '../../src/config/env';
 import { WebhooksService } from '../../src/modules/webhooks/webhooks.service';
 
@@ -139,6 +141,16 @@ function createTemplateWebhookMockPrisma() {
             (!where.name || t.name === where.name) &&
             (!where.language || t.language === where.language)
         ) ?? null,
+      create: async ({ data }: { data: Record<string, unknown> }) => {
+        const created = {
+          id: `tpl-${templates.length + 1}`,
+          deletedAt: null,
+          updatedAt: new Date(),
+          ...data,
+        };
+        templates.push(created);
+        return created;
+      },
       update: async ({
         where,
         data,
@@ -225,7 +237,7 @@ function createTemplateWebhookMockPrisma() {
 
   return {
     mockPrisma: mockPrisma as unknown as PrismaClient,
-    store: { templates, automations, webhookEvents, notifications },
+    store: { prisma: mockPrisma as unknown as PrismaClient, channelAccounts, templates, automations, webhookEvents, notifications },
   };
 }
 
@@ -607,5 +619,110 @@ describe('WA-2 Meta Template Status & Category Webhooks', () => {
     expect(store.templates[0].rejectionReason).toBeNull();
     expect(store.automations[0].status).toBe('Active');
     expect(store.notifications[0].title).toBe('WhatsApp Template Approved');
+  });
+
+  it('auto-creates an unknown Meta-created template on APPROVED webhook without duplicating on repeat webhook', async () => {
+    store.channelAccounts[0].accessTokenEncrypted = encryptSecret('waba-a-token', testEnv);
+    const metaClientMock = {
+      listWhatsAppTemplates: vi.fn().mockResolvedValue([
+        {
+          id: '999888777',
+          name: 'meta_created_tpl',
+          language: 'en_US',
+          status: 'APPROVED',
+          category: 'UTILITY',
+          rejected_reason: 'NONE',
+          components: [{ type: 'BODY', text: 'Hello from Meta!' }],
+        },
+      ]),
+    } as unknown as MetaGraphClient;
+
+    const webhookServiceWithMeta = new WebhooksService(
+      () => store.prisma,
+      testEnv,
+      metaClientMock
+    );
+    const appWithMeta = createApp({
+      env: testEnv,
+      webhooksService: webhookServiceWithMeta,
+    });
+
+    const payload = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          id: 'waba-tenant-a',
+          changes: [
+            {
+              field: 'message_template_status_update',
+              value: {
+                event: 'APPROVED',
+                message_template_id: 999888777,
+                message_template_name: 'meta_created_tpl',
+                message_template_language: 'en_US',
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const raw = JSON.stringify(payload);
+
+    const res1 = await request(appWithMeta)
+      .post('/api/v1/webhooks/meta')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', signMetaPayload(raw))
+      .send(raw);
+
+    expect(res1.status).toBe(200);
+    expect(res1.body.data.processedTemplateUpdates).toBe(1);
+    const created = store.templates.find((t) => t.metaTemplateId === '999888777');
+    expect(created).toBeTruthy();
+    expect(created?.customerId).toBe(CUST_A);
+    expect(created?.status).toBe('Approved');
+    expect(created?.rejectionReason).toBeNull();
+
+    // Repeat webhook updates without creating a duplicate
+    const res2 = await request(appWithMeta)
+      .post('/api/v1/webhooks/meta')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', signMetaPayload(raw))
+      .send(raw);
+    expect(res2.status).toBe(200);
+    expect(store.templates.filter((t) => t.metaTemplateId === '999888777')).toHaveLength(1);
+  });
+
+  it('safely ignores unknown template webhook when WABA token is unavailable or template is not on Meta', async () => {
+    const payload = {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          id: 'waba-tenant-a',
+          changes: [
+            {
+              field: 'message_template_status_update',
+              value: {
+                event: 'APPROVED',
+                message_template_id: 555444333,
+                message_template_name: 'unknown_tpl',
+                message_template_language: 'en_US',
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const raw = JSON.stringify(payload);
+    const countBefore = store.templates.length;
+
+    const res = await request(app)
+      .post('/api/v1/webhooks/meta')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', signMetaPayload(raw))
+      .send(raw);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.processedTemplateUpdates).toBe(0);
+    expect(store.templates).toHaveLength(countBefore);
   });
 });
