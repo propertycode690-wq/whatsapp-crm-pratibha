@@ -57,6 +57,61 @@ const SAFE_CHANNEL_SELECT = {
   updatedAt: true,
 } as const;
 
+const TOKEN_EXPIRY_WARNING_DAYS = 7;
+
+export function enrichWhatsAppChannelHealth<
+  T extends {
+    channelType?: string;
+    status?: string;
+    wabaId?: string | null;
+    tokenExpiresAt?: Date | string | null;
+    lastErrorCode?: string | null;
+  }
+>(channel: T) {
+  if (channel.channelType && channel.channelType !== 'WhatsApp') {
+    return {
+      ...channel,
+      tokenExpired: false,
+      tokenExpiringSoon: false,
+      daysUntilTokenExpiry: null as number | null,
+      tokenInvalidOrRevoked: false,
+      needsReconnect: false,
+      reconnectReason: null as string | null,
+    };
+  }
+  const expiresAtMs = channel.tokenExpiresAt ? new Date(channel.tokenExpiresAt).getTime() : NaN;
+  const hasExpiry = Number.isFinite(expiresAtMs);
+  const nowMs = Date.now();
+  const tokenExpired = hasExpiry && expiresAtMs <= nowMs;
+  const daysUntilTokenExpiry = hasExpiry
+    ? Math.ceil((expiresAtMs - nowMs) / 86_400_000)
+    : null;
+  const tokenExpiringSoon =
+    hasExpiry && !tokenExpired && daysUntilTokenExpiry !== null && daysUntilTokenExpiry <= TOKEN_EXPIRY_WARNING_DAYS;
+  const tokenInvalidOrRevoked = String(channel.lastErrorCode || '').trim() === '190';
+  const needsReconnect = Boolean(tokenInvalidOrRevoked || tokenExpired || tokenExpiringSoon);
+
+  let reconnectReason: string | null = null;
+  if (tokenInvalidOrRevoked) {
+    reconnectReason =
+      'Meta access token expired or was revoked (Error 190). Please reconnect your WhatsApp account.';
+  } else if (tokenExpired) {
+    reconnectReason = 'Meta access token has expired. Please reconnect your WhatsApp account.';
+  } else if (tokenExpiringSoon) {
+    reconnectReason = `Meta access token expires in ${Math.max(0, daysUntilTokenExpiry ?? 0)} day(s). Reconnect to avoid service disruption.`;
+  }
+
+  return {
+    ...channel,
+    tokenExpired,
+    tokenExpiringSoon,
+    daysUntilTokenExpiry,
+    tokenInvalidOrRevoked,
+    needsReconnect,
+    reconnectReason,
+  };
+}
+
 export class ChannelsService {
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
@@ -144,24 +199,27 @@ export class ChannelsService {
 
   async getWhatsAppStatus(customerId: string) {
     const prisma = this.getPrisma();
-    const accounts = await prisma.channelAccount.findMany({
+    const rows = await prisma.channelAccount.findMany({
       where: { customerId, channelType: 'WhatsApp' },
       orderBy: { updatedAt: 'desc' },
       select: SAFE_CHANNEL_SELECT,
     });
+    const accounts = rows.map((row) => enrichWhatsAppChannelHealth(row));
     return {
       connectedCount: accounts.filter((a) => a.status === 'connected').length,
+      needsReconnect: accounts.some((a) => a.needsReconnect),
       accounts,
     };
   }
 
   async list(customerId: string) {
     const prisma = this.getPrisma();
-    return prisma.channelAccount.findMany({
+    const rows = await prisma.channelAccount.findMany({
       where: { customerId },
       orderBy: { createdAt: 'desc' },
       select: SAFE_CHANNEL_SELECT,
     });
+    return rows.map((row) => enrichWhatsAppChannelHealth(row));
   }
 
   async connectWhatsApp(

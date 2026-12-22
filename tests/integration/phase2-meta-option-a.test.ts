@@ -389,5 +389,114 @@ describe('Phase 2 Meta Option A: WhatsApp Embedded Signup & FB/IG Lead Ads', () 
     expect(details.platform).toBe('ig');
     expect(calls).toBe(2);
   });
+
+  it('exposes token expiry warning, error 190 reconnect state, supports CLOUD_API vs COEXISTENCE, and reconnects without duplicating ChannelAccount', async () => {
+    const soon = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
+    mockDb.channelAccounts.push(
+      {
+        id: 'ch-expiring-1',
+        customerId: UUID_CUST_1,
+        channelType: 'WhatsApp',
+        phoneNumberId: 'pn-expiring',
+        wabaId: 'waba-expiring',
+        status: 'connected',
+        tokenType: 'long_lived',
+        tokenExpiresAt: soon,
+        lastErrorCode: null,
+        updatedAt: new Date(),
+      },
+      {
+        id: 'ch-err190-2',
+        customerId: UUID_CUST_2,
+        channelType: 'WhatsApp',
+        phoneNumberId: 'pn-err190',
+        wabaId: 'waba-err190',
+        status: 'disconnected',
+        tokenType: 'long_lived',
+        tokenExpiresAt: null,
+        lastErrorCode: '190',
+        lastErrorMessage: 'Session expired',
+        updatedAt: new Date(),
+      }
+    );
+
+    const fetchMock = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/oauth/access_token')) {
+        return new Response(JSON.stringify({ access_token: 'new-token-after-reconnect', token_type: 'bearer', expires_in: 5184000 }), { status: 200 });
+      }
+      if (url.includes('/debug_token')) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              is_valid: true,
+              app_id: testEnv.META_APP_ID,
+              user_id: 'meta-user-2',
+              expires_at: Math.floor((Date.now() + 60 * 24 * 60 * 60 * 1000) / 1000),
+              scopes: ['whatsapp_business_management', 'whatsapp_business_messaging'],
+              granular_scopes: [{ scope: 'whatsapp_business_management', target_ids: ['waba-err190'] }],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/phone_numbers')) {
+        return new Response(
+          JSON.stringify({
+            data: [{ id: 'pn-err190', display_phone_number: '+919999900001', verified_name: 'Tenant 2 Biz', quality_rating: 'GREEN' }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/subscribed_apps')) {
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch;
+
+    const metaClient = new MetaGraphClient(testEnv, fetchMock);
+    const channelsService = new ChannelsService(() => mockDb.prisma, testEnv, metaClient);
+    const app = createApp({ env: testEnv, channelsService });
+
+    const admin1Token = makeAdminToken(UUID_ADMIN_1, UUID_CUST_1, 'admin1@t1.com');
+    const admin2Token = makeAdminToken(UUID_ADMIN_2, UUID_CUST_2, 'admin2@t2.com');
+
+    // Tenant 1 sees 7-day token expiry warning (and cannot see Tenant 2)
+    const status1 = await request(app)
+      .get('/api/v1/channels/whatsapp/status')
+      .set('Authorization', `Bearer ${admin1Token}`);
+    expect(status1.status).toBe(200);
+    expect(status1.body.data.needsReconnect).toBe(true);
+    expect(status1.body.data.accounts).toHaveLength(1);
+    expect(status1.body.data.accounts[0].tokenExpiringSoon).toBe(true);
+    expect(status1.body.data.accounts[0].tokenExpired).toBe(false);
+    expect(status1.body.data.accounts[0].reconnectReason).toContain('expires in');
+
+    // Tenant 2 sees Error 190 reconnect state
+    const status2Before = await request(app)
+      .get('/api/v1/channels/whatsapp/status')
+      .set('Authorization', `Bearer ${admin2Token}`);
+    expect(status2Before.status).toBe(200);
+    expect(status2Before.body.data.needsReconnect).toBe(true);
+    expect(status2Before.body.data.accounts[0].tokenInvalidOrRevoked).toBe(true);
+    expect(status2Before.body.data.accounts[0].reconnectReason).toContain('Error 190');
+
+    // Tenant 2 reconnects via Standard CLOUD_API Embedded Signup -> updates existing ChannelAccount in place
+    const reconnectRes = await request(app)
+      .post('/api/v1/channels/whatsapp/embedded-signup')
+      .set('Authorization', `Bearer ${admin2Token}`)
+      .send({
+        code: 'reconnect-oauth-code',
+        wabaId: 'waba-err190',
+        phoneNumberId: 'pn-err190',
+        onboardingMode: 'CLOUD_API',
+      });
+    expect(reconnectRes.status).toBe(201);
+    expect(reconnectRes.body.data.id).toBe('ch-err190-2');
+    expect(reconnectRes.body.data.status).toBe('connected');
+    expect(reconnectRes.body.data.onboardingMode).toBe('CLOUD_API');
+    expect(reconnectRes.body.data.lastErrorCode).toBeNull();
+    expect(mockDb.channelAccounts.filter((c) => c.customerId === UUID_CUST_2)).toHaveLength(1);
+  });
 });
 
