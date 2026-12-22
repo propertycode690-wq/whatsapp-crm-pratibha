@@ -18,6 +18,42 @@ export interface ActorContext {
   userAgent?: string;
 }
 
+export async function getMonthlyWhatsAppMessagesUsedMap(
+  prisma: PrismaClient,
+  customerIds: string[],
+  now: Date = new Date()
+): Promise<Map<string, number>> {
+  const usageMap = new Map<string, number>();
+  if (customerIds.length === 0) return usageMap;
+  const msgModel = (prisma as unknown as {
+    message?: { groupBy?: (args: unknown) => Promise<Array<{ customerId: string; _count: { _all: number } }>> };
+  }).message;
+  if (typeof msgModel?.groupBy !== 'function') {
+    return usageMap;
+  }
+
+  const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  const grouped = await msgModel.groupBy({
+    by: ['customerId'],
+    where: {
+      customerId: { in: customerIds },
+      senderType: { in: ['Agent', 'AI'] },
+      isInternalNote: false,
+      status: { in: ['sent', 'delivered', 'read'] },
+      conversation: { channel: 'WhatsApp' },
+      createdAt: { gte: monthStart },
+    },
+    _count: { _all: true },
+  });
+
+  for (const row of grouped) {
+    if (row.customerId) {
+      usageMap.set(row.customerId, Number(row._count?._all ?? 0));
+    }
+  }
+  return usageMap;
+}
+
 export class CustomersService {
   constructor(private readonly getPrisma: () => PrismaClient = getPrismaClient) {}
 
@@ -58,7 +94,16 @@ export class CustomersService {
     ]);
 
     return {
-      items,
+      items: await (async () => {
+        const usageMap = await getMonthlyWhatsAppMessagesUsedMap(
+          prisma,
+          items.map((c) => c.id)
+        );
+        return items.map((c) => ({
+          ...c,
+          messagesSent: usageMap.get(c.id) ?? 0,
+        }));
+      })(),
       meta: buildPaginationMeta(total, query.page, query.limit),
     };
   }
@@ -79,7 +124,11 @@ export class CustomersService {
     if (!customer) {
       throw new NotFoundError('Customer workspace not found');
     }
-    return customer;
+    const usageMap = await getMonthlyWhatsAppMessagesUsedMap(prisma, [customer.id]);
+    return {
+      ...customer,
+      messagesSent: usageMap.get(customer.id) ?? 0,
+    };
   }
 
   async create(dto: CreateCustomerDto, actor: ActorContext) {

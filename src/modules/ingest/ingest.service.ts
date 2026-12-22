@@ -398,7 +398,11 @@ export class IngestService {
     }
 
     if (leadCreated) {
-      realtimeEmitter.emitToSharedLeadAdmins('lead:created', lead);
+      if (lead.customerId) {
+        realtimeEmitter.emitToTenant(lead.customerId, 'lead:created', lead);
+      } else {
+        realtimeEmitter.emitToSuperAdmins('lead:created', lead);
+      }
       if (params.triggerLeadAutomation) {
         await this.automationsService
           .fireEventTrigger({
@@ -998,7 +1002,11 @@ export class IngestService {
     );
 
     if (res.leadCreated) {
-      realtimeEmitter.emitToSharedLeadAdmins('lead:created', res.lead);
+      if (res.lead.customerId) {
+        realtimeEmitter.emitToTenant(res.lead.customerId, 'lead:created', res.lead);
+      } else {
+        realtimeEmitter.emitToSuperAdmins('lead:created', res.lead);
+      }
     }
 
     return {

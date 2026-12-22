@@ -69,12 +69,6 @@ export function initSocketServer(
     if (claims.dashboardTier === DASHBOARD_TIERS.SUPER_ADMIN) {
       socket.join('platform:super_admin');
     }
-    if (
-      claims.dashboardTier === DASHBOARD_TIERS.SUPER_ADMIN ||
-      claims.dashboardTier === DASHBOARD_TIERS.CUSTOMER_ADMIN
-    ) {
-      socket.join('leads:shared_admins');
-    }
 
     logger.debug(
       { userId: claims.sub, customerId: claims.customerId, tier: claims.dashboardTier },
@@ -110,10 +104,5 @@ export const realtimeEmitter = {
   emitToSuperAdmins(event: string, payload: unknown): void {
     if (!ioInstance) return;
     ioInstance.to('platform:super_admin').emit(event, payload);
-  },
-
-  emitToSharedLeadAdmins(event: string, payload: unknown): void {
-    if (!ioInstance) return;
-    ioInstance.to('leads:shared_admins').emit(event, payload);
   },
 };

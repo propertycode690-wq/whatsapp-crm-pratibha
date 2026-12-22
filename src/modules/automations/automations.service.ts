@@ -384,6 +384,20 @@ export class AutomationsService {
     const prisma = this.getPrisma();
     const customerId = this.resolveCustomerId(dto.customerId, actor);
 
+    if (
+      dto.templateId &&
+      typeof (prisma as unknown as { whatsAppTemplate?: { findFirst?: unknown } }).whatsAppTemplate
+        ?.findFirst === 'function'
+    ) {
+      const scopedTemplate = await prisma.whatsAppTemplate.findFirst({
+        where: { id: dto.templateId, customerId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!scopedTemplate) {
+        throw new BadRequestError('WhatsApp template not found in this workspace');
+      }
+    }
+
     if (dto.conditions && typeof dto.conditions === 'object' && 'workflowGraph' in dto.conditions) {
       workflowGraphSchema.parse((dto.conditions as { workflowGraph: unknown }).workflowGraph);
     }
@@ -429,7 +443,21 @@ export class AutomationsService {
 
   async update(id: string, dto: UpdateAutomationDto, actor: AutomationActorContext) {
     const prisma = this.getPrisma();
-    await this.findScopedAutomation(id, actor);
+    const existing = await this.findScopedAutomation(id, actor);
+
+    if (
+      dto.templateId &&
+      typeof (prisma as unknown as { whatsAppTemplate?: { findFirst?: unknown } }).whatsAppTemplate
+        ?.findFirst === 'function'
+    ) {
+      const scopedTemplate = await prisma.whatsAppTemplate.findFirst({
+        where: { id: dto.templateId, customerId: existing.customerId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!scopedTemplate) {
+        throw new BadRequestError('WhatsApp template not found in this workspace');
+      }
+    }
 
     if (dto.conditions && typeof dto.conditions === 'object' && 'workflowGraph' in dto.conditions) {
       workflowGraphSchema.parse((dto.conditions as { workflowGraph: unknown }).workflowGraph);

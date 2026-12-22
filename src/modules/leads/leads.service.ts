@@ -3,6 +3,7 @@ import { DASHBOARD_TIERS, type ActiveRole, type DashboardTier } from '../../comm
 import {
   BadRequestError,
   ConflictError,
+  ForbiddenError,
   NotFoundError,
 } from '../../common/errors/AppError';
 import { buildCsv } from '../../common/utils/csv';
@@ -50,10 +51,27 @@ export class LeadsService {
     return conditions;
   }
 
+  private resolveScopedCustomerId(
+    requestedCustomerId: string | undefined,
+    actor: LeadActorContext
+  ): string | undefined {
+    if (actor.dashboardTier === DASHBOARD_TIERS.SUPER_ADMIN) {
+      return requestedCustomerId ?? actor.tenantCustomerId ?? undefined;
+    }
+    if (!actor.tenantCustomerId) {
+      throw new ForbiddenError('Tenant workspace context is required');
+    }
+    if (requestedCustomerId && requestedCustomerId !== actor.tenantCustomerId) {
+      throw new ForbiddenError('Cross-tenant access is forbidden');
+    }
+    return actor.tenantCustomerId;
+  }
+
   private buildScopedWhere(query: Partial<ListLeadsQuery>, actor: LeadActorContext): Prisma.LeadWhereInput {
+    const scopedCustomerId = this.resolveScopedCustomerId(query.customerId, actor);
     const where: Prisma.LeadWhereInput = {
       deletedAt: null,
-      ...(query.customerId ? { customerId: query.customerId } : {}),
+      ...(scopedCustomerId ? { customerId: scopedCustomerId } : {}),
       ...(query.createdByUserId ? { createdByUserId: query.createdByUserId } : {}),
       ...(query.unassignedOnly ? { assignedTo: null } : {}),
       ...(query.stage ? { stage: query.stage } : {}),
@@ -104,15 +122,31 @@ export class LeadsService {
   async create(dto: CreateLeadDto, actor: LeadActorContext) {
     const prisma = this.getPrisma();
     const originCustomerId =
-      dto.customerId === undefined ? actor.tenantCustomerId ?? null : dto.customerId;
+      this.resolveScopedCustomerId(dto.customerId ?? undefined, actor) ?? null;
+    if (actor.dashboardTier !== DASHBOARD_TIERS.SUPER_ADMIN && !originCustomerId) {
+      throw new ForbiddenError('Tenant workspace context is required');
+    }
+
+    let resolvedAssignedTo: string | null =
+      actor.dashboardTier === DASHBOARD_TIERS.AGENT ? actor.userId : (dto.assignedTo ?? null);
+    if (resolvedAssignedTo && actor.dashboardTier !== DASHBOARD_TIERS.AGENT && originCustomerId) {
+      if (typeof (prisma as unknown as { user?: { findFirst?: unknown } }).user?.findFirst === 'function') {
+        const targetUser = await prisma.user.findFirst({
+          where: { id: resolvedAssignedTo, customerId: originCustomerId, deletedAt: null },
+          select: { id: true },
+        });
+        if (!targetUser) {
+          throw new BadRequestError('Assigned user does not belong to this workspace');
+        }
+      }
+    }
 
     const result = await upsertSharedLeadSafe(
       prisma,
       {
         customerId: originCustomerId,
         createdByUserId: actor.userId,
-        assignedTo:
-          actor.dashboardTier === DASHBOARD_TIERS.AGENT ? actor.userId : (dto.assignedTo ?? null),
+        assignedTo: resolvedAssignedTo,
         name: dto.name,
         phone: dto.phone,
         email: dto.email ?? null,
@@ -135,7 +169,11 @@ export class LeadsService {
     );
 
     if (result.leadCreated) {
-      realtimeEmitter.emitToSharedLeadAdmins('lead:created', result.lead);
+      if (result.lead.customerId) {
+        realtimeEmitter.emitToTenant(result.lead.customerId, 'lead:created', result.lead);
+      } else {
+        realtimeEmitter.emitToSuperAdmins('lead:created', result.lead);
+      }
     }
     return result.lead;
   }
@@ -148,7 +186,7 @@ export class LeadsService {
       merge: 'merge_preserve',
     };
     const strategy = strategyMap[dto.duplicateStrategy];
-    const originCustomerId = actor.tenantCustomerId ?? null;
+    const originCustomerId = this.resolveScopedCustomerId(undefined, actor) ?? null;
 
     let imported = 0;
     let updated = 0;
@@ -219,7 +257,11 @@ export class LeadsService {
     }
 
     if (imported > 0) {
-      realtimeEmitter.emitToSharedLeadAdmins('lead:bulk_imported', { imported });
+      if (originCustomerId) {
+        realtimeEmitter.emitToTenant(originCustomerId, 'lead:bulk_imported', { imported });
+      } else {
+        realtimeEmitter.emitToSuperAdmins('lead:bulk_imported', { imported });
+      }
     }
 
     return {
@@ -234,9 +276,11 @@ export class LeadsService {
 
   private async findScopedLead(id: string, actor: LeadActorContext) {
     const prisma = this.getPrisma();
+    const scopedCustomerId = this.resolveScopedCustomerId(undefined, actor);
     const where: Prisma.LeadWhereInput = {
       id,
       deletedAt: null,
+      ...(scopedCustomerId ? { customerId: scopedCustomerId } : {}),
       ...(actor.dashboardTier === DASHBOARD_TIERS.AGENT
         ? { OR: this.buildAgentOrConditions(actor) }
         : {}),
@@ -295,15 +339,19 @@ export class LeadsService {
 
   async assign(id: string, dto: AssignLeadDto, actor: LeadActorContext) {
     const prisma = this.getPrisma();
-    await this.findScopedLead(id, actor);
+    const lead = await this.findScopedLead(id, actor);
 
     if (dto.assignedTo) {
       const targetUser = await prisma.user.findFirst({
-        where: { id: dto.assignedTo, deletedAt: null },
+        where: {
+          id: dto.assignedTo,
+          deletedAt: null,
+          ...(lead.customerId ? { customerId: lead.customerId } : {}),
+        },
         select: { id: true },
       });
       if (!targetUser) {
-        throw new BadRequestError('Assigned user not found or inactive');
+        throw new BadRequestError('Assigned user not found in this workspace');
       }
     }
 

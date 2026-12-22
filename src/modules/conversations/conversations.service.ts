@@ -195,6 +195,7 @@ export class ConversationsService {
       externalContactId: string;
       leadId?: string | null;
       assignedTo: string | null;
+      allowNullLeadCustomerId?: boolean;
     }
   ) {
     const hasContactModel =
@@ -207,7 +208,13 @@ export class ConversationsService {
       params.leadId &&
       typeof (prisma as unknown as { lead?: { findFirst?: unknown } }).lead?.findFirst === 'function'
         ? await prisma.lead.findFirst({
-            where: { id: params.leadId, deletedAt: null },
+            where: {
+              id: params.leadId,
+              deletedAt: null,
+              ...(params.allowNullLeadCustomerId
+                ? { OR: [{ customerId: params.customerId }, { customerId: null }] }
+                : { customerId: params.customerId }),
+            },
           })
         : null;
 
@@ -292,6 +299,25 @@ export class ConversationsService {
       }
     }
 
+    if (
+      dto.leadId &&
+      typeof (prisma as unknown as { lead?: { findFirst?: unknown } }).lead?.findFirst === 'function'
+    ) {
+      const scopedLead = await prisma.lead.findFirst({
+        where: {
+          id: dto.leadId,
+          deletedAt: null,
+          ...(actor.role === ACTIVE_ROLES.SUPER_ADMIN
+            ? { OR: [{ customerId }, { customerId: null }] }
+            : { customerId }),
+        },
+        select: { id: true },
+      });
+      if (!scopedLead) {
+        throw new NotFoundError('Lead not found in this workspace');
+      }
+    }
+
     // Validate assignedTo belongs to the target tenant; never transfer cross-tenant assignments.
     let resolvedAssignedTo: string | null =
       actor.dashboardTier === DASHBOARD_TIERS.AGENT ? actor.userId : null;
@@ -313,6 +339,7 @@ export class ConversationsService {
       externalContactId: dto.externalContactId,
       leadId: dto.leadId,
       assignedTo: resolvedAssignedTo,
+      allowNullLeadCustomerId: actor.role === ACTIVE_ROLES.SUPER_ADMIN,
     });
 
     const existing = await prisma.conversation.findFirst({

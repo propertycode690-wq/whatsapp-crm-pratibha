@@ -228,7 +228,7 @@ export class ChannelsService {
     actor: ChannelActorContext
   ) {
     const prisma = this.getPrisma();
-    let verifiedQuality = dto.qualityRating ?? 'Green';
+    let verifiedQuality = dto.qualityRating ?? 'UNKNOWN';
     let verifiedPhone = dto.phoneOrUsername;
     let verifiedBusiness = dto.businessName;
     let webhookSubscribed = false;
@@ -291,7 +291,7 @@ export class ChannelsService {
               accessTokenEncrypted: encryptedToken,
               status: 'connected',
               qualityRating: verifiedQuality,
-              messagingLimit: dto.messagingLimit ?? '1K/day',
+              messagingLimit: dto.messagingLimit ?? 'UNKNOWN',
               lastSyncedAt: now,
             },
             select: SAFE_CHANNEL_SELECT,
@@ -309,7 +309,7 @@ export class ChannelsService {
               accessTokenEncrypted: encryptedToken,
               status: 'connected',
               qualityRating: verifiedQuality,
-              messagingLimit: dto.messagingLimit ?? '1K/day',
+              messagingLimit: dto.messagingLimit ?? 'UNKNOWN',
               lastSyncedAt: now,
             },
             select: SAFE_CHANNEL_SELECT,
@@ -517,8 +517,8 @@ export class ChannelsService {
         historySyncStatus: isCoexistence ? 'pending' : null,
         lastErrorCode: null,
         lastErrorMessage: null,
-        qualityRating: matchedPhone?.quality_rating ?? 'Green',
-        messagingLimit: matchedPhone?.messaging_limit_tier ?? '1K/day',
+        qualityRating: matchedPhone?.quality_rating ?? 'UNKNOWN',
+        messagingLimit: matchedPhone?.messaging_limit_tier ?? 'UNKNOWN',
         lastSyncedAt: now,
       };
 

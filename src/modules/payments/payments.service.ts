@@ -92,6 +92,19 @@ export class PaymentsService {
     const prisma = this.getPrisma();
     const customerId = this.resolveCustomerId(dto.customerId, actor);
 
+    if (
+      dto.contactId &&
+      typeof (prisma as unknown as { contact?: { findFirst?: unknown } }).contact?.findFirst === 'function'
+    ) {
+      const scopedContact = await prisma.contact.findFirst({
+        where: { id: dto.contactId, customerId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!scopedContact) {
+        throw new BadRequestError('Contact not found in this workspace');
+      }
+    }
+
     const existing = await prisma.paymentInvoice.findUnique({
       where: { customerId_invoiceNumber: { customerId, invoiceNumber: dto.invoiceNumber } },
       select: { id: true },

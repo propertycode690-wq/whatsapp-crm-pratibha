@@ -2015,7 +2015,11 @@ export class IntegrationsService {
 
       if (upsertRes.leadCreated) {
         importedLeads += 1;
-        realtimeEmitter.emitToSharedLeadAdmins('lead:created', upsertRes.lead);
+        if (upsertRes.lead.customerId) {
+          realtimeEmitter.emitToTenant(upsertRes.lead.customerId, 'lead:created', upsertRes.lead);
+        } else {
+          realtimeEmitter.emitToSuperAdmins('lead:created', upsertRes.lead);
+        }
         if (this.automationsService) {
           await this.automationsService
             .fireEventTrigger({

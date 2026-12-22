@@ -739,4 +739,94 @@ describe('POST /api/v1/external/contacts', () => {
     expect(mock.paymentInvoices.find((p) => p.externalId === 'PAY-AMB-1')?.totalAmount).toBe(100);
     expect(mock.paymentInvoices.find((p) => p.externalId === 'PAY-AMB-2')?.totalAmount).toBe(200);
   });
+
+  it('isolates external pushes by API key tenant even with matching phone/externalIds or customerId override attempts', async () => {
+    // Seed a Workspace B contact, appointment, membership, and payment with identical identifiers
+    mock.contacts.push({
+      id: 'c-t2-existing',
+      customerId: UUID_CUST_2,
+      name: 'Workspace B Original',
+      phone: '+919877776666',
+      externalId: 'EXT-SHARED-1',
+      channel: 'WhatsApp',
+      consentStatus: 'Consent_Pending',
+      deletedAt: null,
+    });
+    mock.appointments.push({
+      id: 'apt-t2-existing',
+      customerId: UUID_CUST_2,
+      contactId: 'c-t2-existing',
+      externalAppointmentId: 'APT-SHARED-1',
+      serviceName: 'Workspace B Service',
+    });
+
+    // Attempt to override tenant via X-Customer-Id header & query param using Tenant 1's API key
+    const res = await request(app)
+      .post(`/api/v1/external/contacts?customerId=${UUID_CUST_2}`)
+      .set('X-API-Key', RAW_KEY_T1)
+      .set('X-Customer-Id', UUID_CUST_2)
+      .send({
+        contacts: [
+          {
+            name: 'Workspace A New Contact',
+            phone: '+919877776666',
+            externalId: 'EXT-SHARED-1',
+            appointments: [
+              {
+                externalId: 'APT-SHARED-1',
+                serviceName: 'Workspace A Service',
+                appointmentDate: '2026-12-28',
+                appointmentTime: '11:00',
+              },
+            ],
+            memberships: [
+              {
+                externalId: 'MEM-SHARED-1',
+                planName: 'Gold',
+                status: 'ACTIVE',
+              },
+            ],
+            payments: [
+              {
+                externalId: 'PAY-SHARED-1',
+                invoiceNo: 'INV-SHARED-1',
+                amount: 500,
+                dueDate: '2026-12-28',
+              },
+            ],
+          },
+        ],
+      });
+
+    expect(res.status).toBe(201);
+    expect(res.body.data).toMatchObject({ created: 1, updated: 0, failed: 0 });
+
+    // Workspace B's contact & appointment remain completely untouched
+    const t2Contact = mock.contacts.find((c) => c.id === 'c-t2-existing');
+    expect(t2Contact?.name).toBe('Workspace B Original');
+    expect(mock.appointments.find((a) => a.id === 'apt-t2-existing')?.serviceName).toBe('Workspace B Service');
+
+    // Workspace A received its own independent records
+    const t1Contact = mock.contacts.find((c) => c.customerId === UUID_CUST_1 && c.phone === '+919877776666');
+    expect(t1Contact?.name).toBe('Workspace A New Contact');
+    expect(mock.appointments.filter((a) => a.customerId === UUID_CUST_1 && a.externalAppointmentId === 'APT-SHARED-1')).toHaveLength(1);
+    expect(mock.memberships.filter((m) => m.customerId === UUID_CUST_1 && m.externalId === 'MEM-SHARED-1')).toHaveLength(1);
+    expect(mock.paymentInvoices.filter((p) => p.customerId === UUID_CUST_1 && p.externalId === 'PAY-SHARED-1')).toHaveLength(1);
+
+    // Passing customerId inside a contact item is rejected by strict DTO validation
+    const itemOverrideRes = await request(app)
+      .post('/api/v1/external/contacts')
+      .set('X-API-Key', RAW_KEY_T1)
+      .send({
+        contacts: [
+          {
+            name: 'Invalid Item',
+            phone: '+919877770000',
+            customerId: UUID_CUST_2,
+          },
+        ],
+      });
+    expect(itemOverrideRes.status).toBe(200);
+    expect(itemOverrideRes.body.data).toMatchObject({ created: 0, failed: 1 });
+  });
 });

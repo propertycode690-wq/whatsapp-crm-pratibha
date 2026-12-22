@@ -394,7 +394,7 @@ describe('Phase 1 Shared Leads, Deduplication, Ingest & Isolation', () => {
     });
   });
 
-  it('allows SUPER_ADMIN and all CUSTOMER_ADMINs to see the full Shared Leads Pool', async () => {
+  it('allows SUPER_ADMIN platform visibility while isolating CUSTOMER_ADMINs to their own workspace leads', async () => {
     const superToken = makeToken(ACTIVE_ROLES.SUPER_ADMIN, DASHBOARD_TIERS.SUPER_ADMIN, UUID_SUPER, null, 'super@crm.com');
     const admin1Token = makeToken(ACTIVE_ROLES.CUSTOMER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN, UUID_ADMIN_1, UUID_CUST_1, 'adminA@t1.com');
     const admin2Token = makeToken(ACTIVE_ROLES.CUSTOMER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN, UUID_ADMIN_2, UUID_CUST_2, 'adminB@t2.com');
@@ -409,8 +409,8 @@ describe('Phase 1 Shared Leads, Deduplication, Ingest & Isolation', () => {
     expect(admin1Res.status).toBe(200);
     expect(admin2Res.status).toBe(200);
     expect(superRes.body.meta.total).toBe(4);
-    expect(admin1Res.body.meta.total).toBe(4);
-    expect(admin2Res.body.meta.total).toBe(4);
+    expect((admin1Res.body.data as Array<{ customerId: string }>).every((l) => l.customerId === UUID_CUST_1)).toBe(true);
+    expect((admin2Res.body.data as Array<{ customerId: string }>).every((l) => l.customerId === UUID_CUST_2)).toBe(true);
   });
 
   it('restricts AGENT visibility to own assigned + own-tenant unassigned leads only and supports claim', async () => {
@@ -439,7 +439,7 @@ describe('Phase 1 Shared Leads, Deduplication, Ingest & Isolation', () => {
     expect(crossClaim.status).toBe(404);
   });
 
-  it('imports CSV/Excel rows via POST /leads/import and preserves original attribution on merge_preserve', async () => {
+  it('imports CSV/Excel rows via POST /leads/import scoped to tenant without touching other workspaces', async () => {
     const admin1Token = makeToken(ACTIVE_ROLES.CUSTOMER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN, UUID_ADMIN_1, UUID_CUST_1, 'adminA@t1.com');
 
     const res = await request(app)
@@ -449,20 +449,20 @@ describe('Phase 1 Shared Leads, Deduplication, Ingest & Isolation', () => {
         source: 'Excel Import',
         duplicateStrategy: 'merge',
         leads: [
-          { name: 'Admin B Updated', phone: '+91 98765-43211' },
+          { name: 'Admin A Same Phone As B', phone: '+91 98765-43211' },
           { name: 'Brand New Lead', phone: '+919999888877', companyName: 'NewCo' },
         ],
       });
 
     expect(res.status).toBe(201);
-    expect(res.body.data.imported).toBe(1);
-    expect(res.body.data.merged).toBe(1);
+    expect(res.body.data.imported).toBe(2);
+    expect(res.body.data.merged).toBe(0);
 
     const existingB = mockDb.leads.find((l) => l.id === '10000000-0000-4000-8000-000000000002');
-    // Original source & createdByUserId are preserved while touchpoint is recorded
+    expect(existingB?.customerId).toBe(UUID_CUST_2);
     expect(existingB?.source).toBe('Meta Ads');
     expect(existingB?.createdByUserId).toBe(UUID_ADMIN_2);
-    expect((existingB?.attributionMeta as { touchpoints?: unknown[] })?.touchpoints?.length).toBe(1);
+    expect(existingB?.attributionMeta).toBeNull();
   });
 
   it('recovers from PostgreSQL P2002 race conditions in upsertSharedLeadSafe', async () => {
@@ -598,18 +598,29 @@ describe('Phase 1 Shared Leads, Deduplication, Ingest & Isolation', () => {
     );
   });
 
-  it('drops cross-tenant assignedTo, requires Super Admin workspace, and auto-creates tenant-owned Contact on Shared Lead chat handoff', async () => {
+  it('rejects cross-tenant leadId, drops cross-tenant assignedTo, requires Super Admin workspace, and auto-creates tenant-owned Contact on chat handoff', async () => {
     const admin2Token = makeToken(ACTIVE_ROLES.CUSTOMER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN, UUID_ADMIN_2, UUID_CUST_2, 'adminB@t2.com');
     const superToken = makeToken(ACTIVE_ROLES.SUPER_ADMIN, DASHBOARD_TIERS.SUPER_ADMIN, UUID_SUPER, null, 'super@crm.com');
 
-    // 1. Customer Admin B opens Shared Lead from Tenant 1 while passing Tenant 1 Agent as assignedTo
-    const handoffRes = await request(app)
+    // 1a. Customer Admin B cannot open a conversation using Tenant 1's leadId (404)
+    const crossTenantLeadRes = await request(app)
       .post('/api/v1/conversations')
       .set('Authorization', `Bearer ${admin2Token}`)
       .send({
         leadId: '10000000-0000-4000-8000-000000000001',
         channel: 'WhatsApp',
         externalContactId: '+919876543210',
+      });
+    expect(crossTenantLeadRes.status).toBe(404);
+
+    // 1b. Customer Admin B opens own Tenant 2 lead while passing Tenant 1 Agent as assignedTo
+    const handoffRes = await request(app)
+      .post('/api/v1/conversations')
+      .set('Authorization', `Bearer ${admin2Token}`)
+      .send({
+        leadId: '10000000-0000-4000-8000-000000000002',
+        channel: 'WhatsApp',
+        externalContactId: '+919876543211',
         assignedTo: UUID_AGENT_1, // belongs to UUID_CUST_1, NOT UUID_CUST_2
       });
 
@@ -618,7 +629,6 @@ describe('Phase 1 Shared Leads, Deduplication, Ingest & Isolation', () => {
     expect(handoffRes.body.data.assignedTo).toBeNull();
     const tenant2Contacts = mockDb.contacts.filter((c) => c.customerId === UUID_CUST_2);
     expect(tenant2Contacts).toHaveLength(1);
-    // Consent is never copied from another tenant or Shared Lead
     expect(tenant2Contacts[0].consentStatus).toBe('Consent_Pending');
 
     // Re-opening does not create duplicate Contact or Conversation in Tenant 2
@@ -626,9 +636,9 @@ describe('Phase 1 Shared Leads, Deduplication, Ingest & Isolation', () => {
       .post('/api/v1/conversations')
       .set('Authorization', `Bearer ${admin2Token}`)
       .send({
-        leadId: '10000000-0000-4000-8000-000000000001',
+        leadId: '10000000-0000-4000-8000-000000000002',
         channel: 'WhatsApp',
-        externalContactId: '+919876543210',
+        externalContactId: '+919876543211',
       });
     expect(repeatRes.status).toBe(200);
     expect(mockDb.contacts.filter((c) => c.customerId === UUID_CUST_2)).toHaveLength(1);

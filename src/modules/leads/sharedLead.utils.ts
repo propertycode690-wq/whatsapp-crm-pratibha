@@ -105,20 +105,21 @@ function mergeAttributionMeta(
 
 async function findActiveLeadByPhone(
   prisma: Prisma.TransactionClient | PrismaClient,
+  customerId: string | null,
   normalizedPhone: string,
   rawPhone: string
 ): Promise<Lead | null> {
   const byNormalized = await prisma.lead.findFirst({
-    where: { phoneNormalized: normalizedPhone, deletedAt: null },
+    where: { customerId, phoneNormalized: normalizedPhone, deletedAt: null },
   });
   if (byNormalized) return byNormalized;
 
   return prisma.lead.findFirst({
-    where: { phone: normalizedPhone, deletedAt: null },
+    where: { customerId, phone: normalizedPhone, deletedAt: null },
   }).then(async (exactNorm) => {
     if (exactNorm) return exactNorm;
     if (rawPhone && rawPhone !== normalizedPhone) {
-      return prisma.lead.findFirst({ where: { phone: rawPhone.trim(), deletedAt: null } });
+      return prisma.lead.findFirst({ where: { customerId, phone: rawPhone.trim(), deletedAt: null } });
     }
     return null;
   });
@@ -132,7 +133,7 @@ async function applyDuplicateRule(
   strategy: SharedLeadDuplicateStrategy
 ): Promise<UpsertSharedLeadResult> {
   if (strategy === 'strict_conflict') {
-    throw new ConflictError('A lead with this phone number already exists in the shared pool', [
+    throw new ConflictError('A lead with this phone number already exists in this workspace', [
       { field: 'existingLeadId', message: existing.id },
       { field: 'existingLeadName', message: existing.name },
     ]);
@@ -204,7 +205,8 @@ export async function upsertSharedLeadSafe(
     throw new BadRequestError('Valid phone number is required');
   }
 
-  const existing = await findActiveLeadByPhone(prisma, normalizedPhone, input.phone);
+  const targetCustomerId = input.customerId ?? null;
+  const existing = await findActiveLeadByPhone(prisma, targetCustomerId, normalizedPhone, input.phone);
   if (existing) {
     return applyDuplicateRule(prisma, existing, input, normalizedPhone, strategy);
   }
@@ -248,7 +250,7 @@ export async function upsertSharedLeadSafe(
     if (!isPrismaUniqueConstraintError(err)) {
       throw err;
     }
-    const winner = await findActiveLeadByPhone(prisma, normalizedPhone, input.phone);
+    const winner = await findActiveLeadByPhone(prisma, targetCustomerId, normalizedPhone, input.phone);
     if (!winner) {
       throw err;
     }
