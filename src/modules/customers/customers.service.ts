@@ -4,6 +4,8 @@ import { BadRequestError, ConflictError, NotFoundError } from '../../common/erro
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { hashPassword } from '../../common/utils/password';
 import { getPrismaClient } from '../../config/database';
+import { enqueueCampaignJob } from '../../queues';
+import { QuotaService, computeQuotaUsage } from '../quota/quota.service';
 import { SubscriptionService } from '../subscriptions/subscription.service';
 import {
   buildSubscriptionFields,
@@ -102,14 +104,20 @@ export class CustomersService {
 
     return {
       items: await (async () => {
-        const usageMap = await getMonthlyWhatsAppMessagesUsedMap(
-          prisma,
-          items.map((c) => c.id)
-        );
-        return items.map((c) => ({
-          ...c,
-          messagesSent: usageMap.get(c.id) ?? 0,
-        }));
+        const customerIds = items.map((c) => c.id);
+        const [usageMap, reservedMap] = await Promise.all([
+          getMonthlyWhatsAppMessagesUsedMap(prisma, customerIds),
+          new QuotaService(this.getPrisma).getReservedMap(customerIds).catch(() => new Map<string, number>()),
+        ]);
+        return items.map((c) => {
+          const used = usageMap.get(c.id) ?? 0;
+          const reserved = reservedMap.get(c.id) ?? 0;
+          return {
+            ...c,
+            messagesSent: used,
+            quota: computeQuotaUsage(c.monthlyQuota, used, reserved),
+          };
+        });
       })(),
       meta: buildPaginationMeta(total, query.page, query.limit),
     };
@@ -132,9 +140,12 @@ export class CustomersService {
       throw new NotFoundError('Customer workspace not found');
     }
     const usageMap = await getMonthlyWhatsAppMessagesUsedMap(prisma, [customer.id]);
+    const liveQuota = await new QuotaService(this.getPrisma).getUsage(customer.id).catch(() => null);
     return {
       ...customer,
       messagesSent: usageMap.get(customer.id) ?? 0,
+      quota:
+        liveQuota ?? computeQuotaUsage(customer.monthlyQuota, usageMap.get(customer.id) ?? 0, 0),
     };
   }
 
@@ -255,7 +266,7 @@ export class CustomersService {
     }
     const touchesSubscription = touchesSchedule || dto.contractAmount !== undefined;
 
-    return prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx) => {
       const updated = await tx.customer.update({
         where: { id },
         data: {
@@ -284,8 +295,16 @@ export class CustomersService {
           resourceId: id,
           ipAddress: actor.ipAddress?.slice(0, 64),
           userAgent: actor.userAgent?.slice(0, 255),
-          beforeState: { companyName: existing.companyName, planTier: existing.planTier },
-          afterState: { companyName: updated.companyName, planTier: updated.planTier },
+          beforeState: {
+            companyName: existing.companyName,
+            planTier: existing.planTier,
+            monthlyQuota: existing.monthlyQuota,
+          },
+          afterState: {
+            companyName: updated.companyName,
+            planTier: updated.planTier,
+            monthlyQuota: updated.monthlyQuota,
+          },
         },
       });
 
@@ -315,6 +334,14 @@ export class CustomersService {
 
       return updated;
     });
+
+    // Raising the quota restores messaging immediately: resume campaigns paused for quota.
+    if (dto.monthlyQuota !== undefined && dto.monthlyQuota > existing.monthlyQuota) {
+      await new QuotaService(this.getPrisma)
+        .resumeQuotaPausedCampaigns((data) => enqueueCampaignJob(data), id)
+        .catch(() => 0);
+    }
+    return result;
   }
 
   async renewSubscription(id: string, dto: RenewSubscriptionDto, actor: ActorContext) {

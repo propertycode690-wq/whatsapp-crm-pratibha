@@ -976,6 +976,26 @@ model MessagePricing {
   walletTransactions WalletTransaction[]
 }
 
+enum QuotaReservationStatus {
+  Reserved
+  Consumed
+  Released
+}
+
+// One row per outgoing WhatsApp message that was admitted against the workspace monthly quota.
+// UNIQUE(messageId) makes reservation idempotent, so retries never double-count.
+model MessageQuotaReservation {
+  id         String                 @id @default(uuid()) @db.Uuid
+  customerId String                 @db.Uuid
+  messageId  String                 @unique @db.Uuid
+  period     String                 @db.VarChar(7)
+  status     QuotaReservationStatus @default(Reserved)
+  createdAt  DateTime               @default(now())
+  updatedAt  DateTime               @updatedAt
+
+  @@index([customerId, period, status])
+}
+
 model WalletTransaction {
   id               String                  @id @default(uuid()) @db.Uuid
   customerId       String                  @db.Uuid

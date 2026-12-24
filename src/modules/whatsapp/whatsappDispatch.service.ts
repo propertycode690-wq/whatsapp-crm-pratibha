@@ -9,6 +9,7 @@ import { sanitizeProviderErrorReason } from '../../common/utils/errorSanitizer';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { realtimeEmitter } from '../../realtime/socket';
+import { QuotaService, quotaExhaustedMessage } from '../quota/quota.service';
 import { WalletService } from '../wallet/wallet.service';
 
 export interface ResolvedWhatsAppCredentials {
@@ -38,6 +39,8 @@ export interface SendDirectWhatsAppResult {
   messageId: string;
   externalMessageId?: string;
   errorReason?: string;
+  /** Machine-readable failure class so callers (campaigns) can pause instead of failing. */
+  errorCode?: 'QUOTA_EXHAUSTED' | 'INSUFFICIENT_BALANCE' | 'SPEND_CAP_EXCEEDED';
   walletDeducted?: number;
 }
 
@@ -75,7 +78,8 @@ export class WhatsAppDispatchService {
     private readonly env: AppEnv = getEnv(),
     private readonly metaClient: MetaGraphClient = new MetaGraphClient(env),
     private readonly walletService: WalletService = new WalletService(getPrisma, env),
-    directOptions: DispatchDirectOptions = {}
+    directOptions: DispatchDirectOptions = {},
+    private readonly quotaService: QuotaService = new QuotaService(getPrisma)
   ) {
     this.directMaxAttempts = Math.max(1, directOptions.maxAttempts ?? 3);
     this.directBaseRetryDelayMs = Math.max(1, directOptions.baseRetryDelayMs ?? (env.NODE_ENV === 'test' ? 5 : 1000));
@@ -182,6 +186,17 @@ export class WhatsAppDispatchService {
       return;
     }
 
+    // Monthly quota admission (idempotent per message, so BullMQ retries never double-count).
+    const admission = await this.quotaService.reserve(msg.customerId, msg.id);
+    if (!admission.ok) {
+      await failMessage(
+        admission.reason === 'QUOTA_EXHAUSTED'
+          ? quotaExhaustedMessage(admission.usage)
+          : 'Workspace not found'
+      );
+      return;
+    }
+
     const pricingCategory: PricingCategory =
       msg.messageType === 'template' ? 'Utility' : 'Service';
     const chargeKey = `wa_msg_${msg.id}`;
@@ -195,6 +210,7 @@ export class WhatsAppDispatchService {
     });
 
     if (!deduction.ok) {
+      await this.quotaService.release(msg.id);
       await failMessage(
         deduction.reason === 'INSUFFICIENT_BALANCE'
           ? 'Insufficient wallet balance'
@@ -226,6 +242,7 @@ export class WhatsAppDispatchService {
           errorReason: null,
         },
       });
+      await this.quotaService.consume(msg.id);
       realtimeEmitter.emitToTenant(msg.customerId, 'conversation:message', updated);
     } catch (err) {
       if (err instanceof MetaGraphError && (err.metaCode === 190 || err.statusCode === 401)) {
@@ -244,7 +261,8 @@ export class WhatsAppDispatchService {
         throw err;
       }
 
-      // Permanent failure or final retry exhausted: refund wallet deduction idempotently
+      // Permanent failure or final retry exhausted: give the quota slot back and refund wallet
+      await this.quotaService.release(msg.id);
       if (
         deduction.deducted > 0 &&
         typeof this.walletService.refundMessageDeduction === 'function'
@@ -351,6 +369,24 @@ export class WhatsAppDispatchService {
       return { ok: false, messageId: msgRecord.id, errorReason: reason };
     }
 
+    const admission = await this.quotaService.reserve(params.customerId, msgRecord.id);
+    if (!admission.ok) {
+      const reason =
+        admission.reason === 'QUOTA_EXHAUSTED'
+          ? quotaExhaustedMessage(admission.usage)
+          : 'Workspace not found';
+      await prisma.message.update({
+        where: { id: msgRecord.id },
+        data: { status: 'failed', errorReason: reason },
+      });
+      return {
+        ok: false,
+        messageId: msgRecord.id,
+        errorReason: reason,
+        ...(admission.reason === 'QUOTA_EXHAUSTED' ? { errorCode: 'QUOTA_EXHAUSTED' as const } : {}),
+      };
+    }
+
     const category: PricingCategory =
       params.pricingCategory ?? (params.type === 'template' ? 'Marketing' : 'Service');
     const chargeKey = `wa_msg_${msgRecord.id}`;
@@ -369,11 +405,18 @@ export class WhatsAppDispatchService {
         deduction.reason === 'INSUFFICIENT_BALANCE'
           ? 'Insufficient wallet balance'
           : 'Monthly spend cap exceeded';
+      await this.quotaService.release(msgRecord.id);
       await prisma.message.update({
         where: { id: msgRecord.id },
         data: { status: 'failed', errorReason: reason },
       });
-      return { ok: false, messageId: msgRecord.id, errorReason: reason };
+      return {
+        ok: false,
+        messageId: msgRecord.id,
+        errorReason: reason,
+        errorCode:
+          deduction.reason === 'INSUFFICIENT_BALANCE' ? 'INSUFFICIENT_BALANCE' : 'SPEND_CAP_EXCEEDED',
+      };
     }
 
     let lastErr: unknown = null;
@@ -398,6 +441,7 @@ export class WhatsAppDispatchService {
             errorReason: null,
           },
         });
+        await this.quotaService.consume(msgRecord.id);
         realtimeEmitter.emitToTenant(params.customerId, 'conversation:message', updated);
 
         return {
@@ -425,6 +469,7 @@ export class WhatsAppDispatchService {
       }
     }
 
+    await this.quotaService.release(msgRecord.id);
     if (
       deduction.deducted > 0 &&
       typeof this.walletService.refundMessageDeduction === 'function'

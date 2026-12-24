@@ -4,6 +4,7 @@ import { MetaGraphClient } from './common/services/metaGraphClient';
 import { decryptSecret } from './common/utils/crypto';
 import { HandoverService } from './modules/handover/handover.service';
 import { SubscriptionService } from './modules/subscriptions/subscription.service';
+import { QuotaService } from './modules/quota/quota.service';
 import { disconnectDatabase, getPrismaClient } from './config/database';
 import { getEnv } from './config/env';
 import { createLogger } from './config/logger';
@@ -22,6 +23,7 @@ import { WalletService } from './modules/wallet/wallet.service';
 import { WebhooksService } from './modules/webhooks/webhooks.service';
 import { WhatsAppDispatchService } from './modules/whatsapp/whatsappDispatch.service';
 import {
+  enqueueCampaignJob,
   enqueueMetaLeadGenJob,
   initQueuesAndWorkers,
   registerQueueHandlers,
@@ -381,6 +383,7 @@ initSocketServer(server, env, logger);
 
 const subscriptionService = new SubscriptionService(getPrismaClient);
 const handoverService = new HandoverService(getPrismaClient);
+const quotaService = new QuotaService(getPrismaClient);
 const schedulerTimer = setInterval(() => {
   campaignsService.runDueScheduledCampaigns().catch((err) => {
     logger.warn({ err }, 'Scheduled campaign poller error');
@@ -391,6 +394,12 @@ const schedulerTimer = setInterval(() => {
   handoverService.runUnassignedReminders().catch((err) => {
     logger.warn({ err }, 'Handover reminder sweep error');
   });
+  quotaService
+    .settleStaleReservations()
+    .then(() => quotaService.resumeQuotaPausedCampaigns((data) => enqueueCampaignJob(data)))
+    .catch((err) => {
+      logger.warn({ err }, 'Quota sweep error');
+    });
   subscriptionService.runExpirySweep().catch((err) => {
     logger.warn({ err }, 'Subscription expiry sweep error');
   });

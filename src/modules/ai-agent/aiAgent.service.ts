@@ -33,6 +33,27 @@ export function isExplicitHumanHandoverRequest(userMessage: string): boolean {
   );
 }
 
+/**
+ * Detects generic AI fallback replies when a customer's message is gibberish or
+ * unrecognized, even if the model omitted the [UNRESOLVED] tag.
+ */
+export function isUnrecognizedOrFallbackReply(reply: string): boolean {
+  const text = reply.trim();
+  if (!text) return false;
+  return (
+    /\bhaving trouble understanding\b/i.test(text) ||
+    /\b(couldn't|could not|can't|cannot|didn't|did not|unable to)\s+(understand|comprehend|make sense of|process)\s+(your|that|this)\s+(message|request|query|input)\b/i.test(
+      text
+    ) ||
+    /\b(didn't|did not|couldn't|could not)\s+quite\s+(catch|understand|get)\s+(that|what you)\b/i.test(
+      text
+    ) ||
+    /\b(message|input)\s+(is|appears|seems)\s+(unclear|garbled|unrecognized|not clear)\b/i.test(
+      text
+    )
+  );
+}
+
 export interface InboundTelegramMessageHookPayload {
   customerId: string;
   channelAccountId: string;
@@ -551,7 +572,7 @@ export class AiAgentService {
         '- For general conversational or general factual questions (e.g., greetings or general knowledge like "Where is India?"), answer politely, concisely, and accurately without triggering human handover.',
         '- ONLY when the customer explicitly asks to speak with a human, agent, manager, or requests a callback/human assistance, confirm that a human team member will assist them and append [HANDOVER_NEEDED] at the very end.',
         '- ALSO append [HANDOVER_NEEDED] (and tell the customer a human will follow up) when the situation clearly needs a person: an angry or distressed customer, a formal complaint, a legal threat, a refund or payment dispute, or a safety/medical emergency.',
-        '- If you cannot answer the customer\'s question from the Business Knowledge Base (you had to say you do not have that detail), append [UNRESOLVED] at the very end. Do not append it for greetings or questions you answered.',
+        '- If you cannot answer the customer\'s question from the Business Knowledge Base OR cannot understand an unrecognized/gibberish message, append [UNRESOLVED] at the very end. Do not append it for greetings or questions you answered.',
         '- If the customer shows genuine interest in buying, pricing, demo, or availing a business product/service, append [LEAD_QUALIFIED: <brief 1-line requirement>] at the very end.',
       ].join('\n'),
       `\nBusiness Knowledge Base:\n${kbBlock}`,
@@ -593,7 +614,6 @@ export class AiAgentService {
     const rawReply = completion.reply;
     const explicitHumanRequest = isExplicitHumanHandoverRequest(params.userMessage);
     const handoverNeeded = /\[HANDOVER_NEEDED\]/i.test(rawReply) || explicitHumanRequest;
-    const unresolved = /\[UNRESOLVED\]/i.test(rawReply);
     const leadMatch = /\[LEAD_QUALIFIED:\s*([^\]]+)\]/i.exec(rawReply);
     const qualifiedRequirement = leadMatch?.[1]?.trim() || null;
 
@@ -602,6 +622,9 @@ export class AiAgentService {
       .replace(/\[UNRESOLVED\]/gi, '')
       .replace(/\[LEAD_QUALIFIED:[^\]]*\]/gi, '')
       .trim();
+
+    const unresolved =
+      /\[UNRESOLVED\]/i.test(rawReply) || isUnrecognizedOrFallbackReply(cleanReply);
 
     if (
       !params.conversationId &&

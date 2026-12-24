@@ -43,6 +43,7 @@ export interface CreateAppOptions {
   leadsService?: LeadsService;
   contactsService?: ContactsService;
   walletService?: WalletService;
+  quotaService?: import('./modules/quota/quota.service').QuotaService;
   billingService?: BillingService;
   channelsService?: ChannelsService;
   webhooksService?: WebhooksService;
@@ -122,6 +123,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
       leadsService: options.leadsService,
       contactsService: options.contactsService,
       walletService: options.walletService,
+      quotaService: options.quotaService,
       billingService: options.billingService,
       channelsService: options.channelsService,
       webhooksService: options.webhooksService,

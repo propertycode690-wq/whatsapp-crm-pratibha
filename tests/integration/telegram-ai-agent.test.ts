@@ -6,7 +6,7 @@ import type { TelegramBotClient } from '../../src/common/services/telegramBotCli
 import { encryptSecret } from '../../src/common/utils/crypto';
 import { deriveTelegramWebhookSecret } from '../../src/common/utils/telegramWebhook';
 import { parseEnv } from '../../src/config/env';
-import { AiAgentService } from '../../src/modules/ai-agent/aiAgent.service';
+import { AiAgentService, isUnrecognizedOrFallbackReply } from '../../src/modules/ai-agent/aiAgent.service';
 import { AiProviderRegistry } from '../../src/modules/ai-agent/providers/aiProvider.registry';
 import { TelegramDispatchService } from '../../src/modules/campaigns/telegramDispatch.service';
 import { WebhooksService } from '../../src/modules/webhooks/webhooks.service';
@@ -438,5 +438,186 @@ describe('Telegram Bot + F7 Sales AI Agent Integration', () => {
     expect(failedCross?.status).toBe('failed');
     expect(failedCross?.errorReason).toBe('No connected Telegram bot for this workspace');
     expect(sentTelegram).toHaveLength(1);
+  });
+
+  it('triggers Telegram handover on repeated fallback/gibberish, explicit request, and 3 AI failures, while stopping AI and deduplicating notifications', async () => {
+    const convs: Array<Record<string, any>> = [
+      {
+        id: 'tg-conv-1',
+        customerId: CUST_1,
+        channel: 'Telegram',
+        channelAccountId: CHAN_1,
+        externalContactId: '9100',
+        leadId: null,
+        assignedTo: null,
+        aiPaused: false,
+        optedOut: false,
+        handoverStatus: 'None',
+        handoverReason: null,
+        handoverNote: null,
+        handoverRequestedAt: null,
+        handoverRequestedBy: null,
+        handoverReminderSentAt: null,
+        aiFailureCount: 0,
+      },
+    ];
+    const notifications: Array<Record<string, any>> = [];
+    const sentTg: Array<{ chatId: string; text: string }> = [];
+
+    const matchConv = (c: Record<string, any>, where: Record<string, any> = {}) =>
+      Object.entries(where).every(([k, v]) => {
+        if (v && typeof v === 'object' && 'gt' in v) return Number(c[k] ?? 0) > v.gt;
+        return c[k] === v;
+      });
+
+    const prisma: any = {
+      customer: {
+        findFirst: async () => ({ companyName: 'Arogya Clinic', industry: 'Healthcare' }),
+        findUnique: async () => ({ companyName: 'Arogya Clinic' }),
+      },
+      channelAccount: {
+        findFirst: async () => ({
+          id: CHAN_1,
+          botTokenEncrypted: encryptSecret('123456:tg-token', testEnv),
+        }),
+      },
+      aiAgentConfig: { findUnique: async () => ({ agentEnabled: true, settings: { model: 'gpt-4o-mini' }, systemInstructions: null, monthlySpendCapUsd: 50 }) },
+      aiKnowledgeItem: { findMany: async () => [] },
+      aiActivityLog: { findMany: async () => [], create: async () => ({}) },
+      message: { findMany: async () => [], create: async () => ({ id: 'm1' }) },
+      contact: { findFirst: async () => null },
+      lead: { findFirst: async () => null },
+      user: { findFirst: async () => null },
+      notification: { create: async ({ data }: any) => (notifications.push(data), data) },
+      conversation: {
+        findFirst: async ({ where }: any) => convs.find((c) => matchConv(c, where)) ?? null,
+        update: async ({ where, data }: any) => {
+          const c = convs.find((x) => x.id === where.id)!;
+          if (data.aiFailureCount && typeof data.aiFailureCount === 'object' && 'increment' in data.aiFailureCount) {
+            c.aiFailureCount = (c.aiFailureCount ?? 0) + data.aiFailureCount.increment;
+          } else {
+            Object.assign(c, data);
+          }
+          return c;
+        },
+        updateMany: async ({ where, data }: any) => {
+          const hit = convs.filter((c) => matchConv(c, where));
+          hit.forEach((c) => Object.assign(c, data));
+          return { count: hit.length };
+        },
+      },
+    };
+
+    let replyText = "I'm having trouble understanding your message.";
+    let shouldFailProvider = false;
+    const registry: any = {
+      getProvider: () => ({
+        generateCompletion: async () => {
+          if (shouldFailProvider) throw new Error('OpenAI timeout');
+          return {
+            provider: 'openai',
+            model: 'gpt-4o-mini',
+            reply: replyText,
+            promptTokens: 10,
+            completionTokens: 10,
+            estimatedCostUsd: 0.0001,
+          };
+        },
+      }),
+    };
+    const tgClient: any = {
+      sendMessage: async (_t: string, chatId: string, text: string) => {
+        sentTg.push({ chatId, text });
+        return { messageId: sentTg.length, chatId };
+      },
+    };
+
+    const ai = new AiAgentService(() => prisma, testEnv, registry, undefined, tgClient);
+    const conv = () => convs[0]!;
+
+    // Verify fallback detector
+    expect(isUnrecognizedOrFallbackReply("I'm having trouble understanding your message.")).toBe(true);
+    expect(isUnrecognizedOrFallbackReply("Sorry, I couldn't understand your message.")).toBe(true);
+    expect(isUnrecognizedOrFallbackReply('Our consultation fee is INR 500.')).toBe(false);
+
+    // 1. First gibberish message -> NO immediate handover (aiFailureCount = 1)
+    await ai.handleInboundTelegramMessage({
+      customerId: CUST_1,
+      channelAccountId: CHAN_1,
+      conversationId: conv().id,
+      chatId: '9100',
+      bodyText: 'asdfjkl???',
+      aiPaused: conv().aiPaused,
+      optedOut: false,
+    });
+    expect(conv().handoverStatus).toBe('None');
+    expect(conv().aiPaused).toBe(false);
+    expect(conv().aiFailureCount).toBe(1);
+
+    // 2. Second consecutive fallback reply -> triggers ai_unresolved handover & notifies admin once
+    replyText = "Sorry, I couldn't understand your message.";
+    await ai.handleInboundTelegramMessage({
+      customerId: CUST_1,
+      channelAccountId: CHAN_1,
+      conversationId: conv().id,
+      chatId: '9100',
+      bodyText: 'qwerty!!',
+      aiPaused: conv().aiPaused,
+      optedOut: false,
+    });
+    expect(conv().handoverStatus).toBe('Pending');
+    expect(conv().handoverReason).toBe('ai_unresolved');
+    expect(conv().aiPaused).toBe(true);
+    expect(notifications.filter((n) => n.type === 'HANDOVER_REQUESTED')).toHaveLength(1);
+
+    // 3. Subsequent message while paused -> AI stops replying, no duplicate notification
+    const sentBefore = sentTg.length;
+    await ai.handleInboundTelegramMessage({
+      customerId: CUST_1,
+      channelAccountId: CHAN_1,
+      conversationId: conv().id,
+      chatId: '9100',
+      bodyText: 'Hello?',
+      aiPaused: conv().aiPaused,
+      optedOut: false,
+    });
+    expect(sentTg).toHaveLength(sentBefore);
+    expect(notifications.filter((n) => n.type === 'HANDOVER_REQUESTED')).toHaveLength(1);
+
+    // Reset conversation for explicit human request test
+    Object.assign(conv(), { aiPaused: false, handoverStatus: 'None', handoverReason: null, aiFailureCount: 0 });
+    replyText = 'Sure, connecting you to a team member.';
+    await ai.handleInboundTelegramMessage({
+      customerId: CUST_1,
+      channelAccountId: CHAN_1,
+      conversationId: conv().id,
+      chatId: '9100',
+      bodyText: 'Please connect me to a human agent',
+      aiPaused: false,
+      optedOut: false,
+    });
+    expect(conv().handoverStatus).toBe('Pending');
+    expect(conv().handoverReason).toBe('customer_request');
+    expect(conv().aiPaused).toBe(true);
+
+    // Reset conversation for 3 consecutive AI failure handover test
+    Object.assign(conv(), { aiPaused: false, handoverStatus: 'None', handoverReason: null, aiFailureCount: 0 });
+    shouldFailProvider = true;
+    for (let i = 0; i < 3; i += 1) {
+      await ai
+        .handleInboundTelegramMessage({
+          customerId: CUST_1,
+          channelAccountId: CHAN_1,
+          conversationId: conv().id,
+          chatId: '9100',
+          bodyText: 'Price?',
+          aiPaused: conv().aiPaused,
+          optedOut: false,
+        })
+        .catch(() => {});
+    }
+    expect(conv().handoverStatus).toBe('Pending');
+    expect(conv().handoverReason).toBe('ai_failures');
+    expect(conv().aiPaused).toBe(true);
   });
 });

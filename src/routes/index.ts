@@ -11,6 +11,8 @@ import { createContactsRouter } from '../modules/contacts/contacts.routes';
 import type { ContactsService } from '../modules/contacts/contacts.service';
 import { createUsersRouter } from '../modules/users/users.routes';
 import type { UsersService } from '../modules/users/users.service';
+import { createQuotaRouter } from '../modules/quota/quota.routes';
+import type { QuotaService } from '../modules/quota/quota.service';
 import { createWalletRouter } from '../modules/wallet/wallet.routes';
 import type { WalletService } from '../modules/wallet/wallet.service';
 import { createBillingRouter } from '../modules/billing/billing.routes';
@@ -76,6 +78,7 @@ export interface CreateApiV1RouterOptions {
   leadsService?: LeadsService;
   contactsService?: ContactsService;
   walletService?: WalletService;
+  quotaService?: QuotaService;
   billingService?: BillingService;
   channelsService?: ChannelsService;
   webhooksService?: WebhooksService;
@@ -131,6 +134,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): Route
     '/contacts',
     createContactsRouter({ env: options.env, contactsService: options.contactsService })
   );
+  router.use('/quota', createQuotaRouter({ env: options.env, quotaService: options.quotaService }));
   router.use(
     '/wallet',
     createWalletRouter({ env: options.env, walletService: options.walletService })

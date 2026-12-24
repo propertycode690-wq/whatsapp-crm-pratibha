@@ -10,6 +10,7 @@ import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { getMonthlyWhatsAppMessagesUsedMap } from '../customers/customers.service';
+import { QuotaService } from '../quota/quota.service';
 import type {
   ListWalletTxQuery,
   RazorpayVerifyDto,
@@ -104,6 +105,7 @@ export class WalletService {
     const availableBalance = Number((walletBalance - reservedBalance).toFixed(4));
     const usageMap = await getMonthlyWhatsAppMessagesUsedMap(prisma, [customer.id]);
     const messagesSent = usageMap.get(customer.id) ?? 0;
+    const quota = await new QuotaService(this.getPrisma).getUsage(customer.id).catch(() => null);
 
     return {
       customerId: customer.id,
@@ -114,6 +116,7 @@ export class WalletService {
       monthlySpend: Number(customer.monthlySpend),
       monthlyQuota: Number((customer as { monthlyQuota?: number }).monthlyQuota ?? 1000),
       messagesSent,
+      quota,
       autoRechargeEnabled: customer.autoRechargeEnabled,
       autoRechargeThreshold: Number(customer.autoRechargeThreshold),
       autoRechargeAmount: Number(customer.autoRechargeAmount),

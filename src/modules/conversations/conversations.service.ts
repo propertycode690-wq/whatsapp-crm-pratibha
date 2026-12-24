@@ -1,6 +1,6 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { ACTIVE_ROLES, DASHBOARD_TIERS, type ActiveRole, type DashboardTier } from '../../common/constants/roles';
-import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
+import { BadRequestError, NotFoundError, QuotaExceededError } from '../../common/errors/AppError';
 import { buildPaginationMeta, type paginationQuerySchema } from '../../common/utils/pagination';
 import { MetaGraphClient } from '../../common/services/metaGraphClient';
 import { decryptSecret } from '../../common/utils/crypto';
@@ -9,6 +9,7 @@ import { getEnv, type AppEnv } from '../../config/env';
 import { enqueueMessageJob } from '../../queues';
 import { realtimeEmitter } from '../../realtime/socket';
 import { normalizeLeadPhoneE164 } from '../leads/sharedLead.utils';
+import { QuotaService, quotaExhaustedMessage } from '../quota/quota.service';
 import type { z } from 'zod';
 import type {
   CreateConversationDto,
@@ -29,7 +30,8 @@ export class ConversationsService {
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
     private readonly env: AppEnv = getEnv(),
-    private readonly metaClient: MetaGraphClient = new MetaGraphClient(env)
+    private readonly metaClient: MetaGraphClient = new MetaGraphClient(env),
+    private readonly quotaService: QuotaService = new QuotaService(getPrisma)
   ) {}
 
   async downloadWhatsAppMedia(mediaId: string, actor: ConversationActorContext) {
@@ -554,6 +556,20 @@ export class ConversationsService {
       return msg;
     });
 
+    if (!isNote && conv.channel === 'WhatsApp') {
+      // Admit against the monthly WhatsApp quota before anything is queued.
+      const admission = await this.quotaService.reserve(conv.customerId, createdMsg.id);
+      if (!admission.ok) {
+        const reason = quotaExhaustedMessage(admission.usage);
+        const failed = await prisma.message.update({
+          where: { id: createdMsg.id },
+          data: { status: 'failed', errorReason: reason },
+        });
+        realtimeEmitter.emitToTenant(conv.customerId, 'conversation:message', failed);
+        throw new QuotaExceededError(reason);
+      }
+    }
+
     realtimeEmitter.emitToTenant(conv.customerId, 'conversation:message', createdMsg);
     if (!isNote) {
       enqueueMessageJob({
@@ -586,6 +602,18 @@ export class ConversationsService {
       throw new BadRequestError('Only failed messages can be retried');
     }
 
+    // Retry on the real channel of the message (Telegram must not go through WhatsApp or its quota).
+    const retryConv = await prisma.conversation.findFirst({
+      where: { id: msg.conversationId, customerId: msg.customerId },
+      select: { channel: true },
+    });
+    const retryChannel = retryConv?.channel ?? 'WhatsApp';
+
+    if (retryChannel === 'WhatsApp') {
+      // A retry re-uses the message id, so an existing reservation is never charged twice.
+      await this.quotaService.assertReserved(msg.customerId, msg.id);
+    }
+
     const retried = await prisma.message.update({
       where: { id: msg.id },
       data: {
@@ -598,7 +626,7 @@ export class ConversationsService {
       customerId: msg.customerId,
       conversationId: msg.conversationId,
       messageId: retried.id,
-      channel: 'WhatsApp',
+      channel: retryChannel,
     }).catch(() => {});
     return retried;
   }

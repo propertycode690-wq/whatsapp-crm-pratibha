@@ -56,6 +56,14 @@ export class ConflictError extends AppError {
   }
 }
 
+export class QuotaExceededError extends AppError {
+  constructor(
+    message = "Monthly message quota exhausted. Outgoing WhatsApp messaging is paused until the quota is increased or the next billing month starts."
+  ) {
+    super(403, "MESSAGE_QUOTA_EXHAUSTED", message);
+  }
+}
+
 export class SubscriptionExpiredError extends AppError {
   constructor(message = 'Your workspace subscription has expired. Please contact your administrator to renew.') {
     super(403, 'SUBSCRIPTION_EXPIRED', message);

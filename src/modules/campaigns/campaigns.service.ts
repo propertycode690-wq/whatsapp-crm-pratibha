@@ -1,6 +1,6 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
-import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
+import { BadRequestError, NotFoundError, QuotaExceededError } from '../../common/errors/AppError';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import {
   DEFAULT_FAILURE_REASON,
@@ -16,6 +16,11 @@ import {
   isWithinQuietHours,
 } from '../automations/automations.service';
 import { normalizePhoneE164 } from '../ingest/ingest.service';
+import {
+  QuotaService,
+  QUOTA_PAUSE_REASON,
+  quotaExhaustedMessage,
+} from '../quota/quota.service';
 import type { WhatsAppDispatchService } from '../whatsapp/whatsappDispatch.service';
 import type { TelegramDispatchService } from './telegramDispatch.service';
 import type {
@@ -38,12 +43,18 @@ export interface CampaignActorContext {
 export class CampaignsService {
   private readonly claimLeaseMs: number;
   private readonly telegramDispatch?: TelegramDispatchService;
+  private readonly quotaService: QuotaService;
 
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
     private readonly whatsappDispatch?: WhatsAppDispatchService,
-    options?: { claimLeaseMs?: number; telegramDispatch?: TelegramDispatchService }
+    options?: {
+      claimLeaseMs?: number;
+      telegramDispatch?: TelegramDispatchService;
+      quotaService?: QuotaService;
+    }
   ) {
+    this.quotaService = options?.quotaService ?? new QuotaService(getPrisma);
     this.claimLeaseMs = Math.max(1000, options?.claimLeaseMs ?? 5 * 60 * 1000);
     this.telegramDispatch = options?.telegramDispatch;
   }
@@ -623,7 +634,24 @@ export class CampaignsService {
     });
     const walletBalance = Number(customer?.walletBalance ?? 0);
 
+    // Monthly WhatsApp quota (Telegram is not quota-limited).
+    const quota =
+      dto.channel === 'Telegram'
+        ? null
+        : await this.quotaService.getUsage(customerId).catch(() => null);
+
     return {
+      quota: quota
+        ? {
+            monthlyQuota: quota.monthlyQuota,
+            used: quota.used + quota.reserved,
+            remaining: quota.remaining,
+            state: quota.state,
+            resetsAt: quota.resetsAt,
+            sufficientQuota: quota.remaining >= recipientCount,
+            willExceedBy: Math.max(0, recipientCount - quota.remaining),
+          }
+        : null,
       totalMatching: groupResult?.uniqueContactCount ?? segResult?.matchedCount ?? recipientCount,
       optedInCount: recipientCount,
       suppressedCount: groupResult?.ineligibleCount ?? segResult?.suppressedCount ?? 0,
@@ -961,6 +989,24 @@ export class CampaignsService {
       }
     }
 
+    let quotaInfo: { remaining: number; pendingRecipients: number; willPause: boolean } | null = null;
+    if ((action === 'send' || action === 'resume') && campaign.channel !== 'Telegram') {
+      const usage = await this.quotaService.getUsage(campaign.customerId);
+      if (usage) {
+        if (usage.remaining <= 0) {
+          throw new QuotaExceededError(quotaExhaustedMessage(usage));
+        }
+        const pending = await prisma.campaignRecipient.count({
+          where: { campaignId: campaign.id, status: 'Pending' },
+        });
+        quotaInfo = {
+          remaining: usage.remaining,
+          pendingRecipients: pending,
+          willPause: pending > usage.remaining,
+        };
+      }
+    }
+
     const isFutureSchedule =
       action === 'resume' &&
       Boolean(campaign.scheduledFor) &&
@@ -977,10 +1023,25 @@ export class CampaignsService {
         ? 'Paused'
         : 'Cancelled';
 
-    const updated = await prisma.campaign.update({
+    const resumeStats =
+      action === 'resume' || action === 'send'
+        ? (() => {
+            const s = { ...((campaign.stats as Record<string, unknown> | null) ?? {}) };
+            delete s.pauseReason;
+            delete s.pauseMessage;
+            return s;
+          })()
+        : undefined;
+    const updatedRow = await prisma.campaign.update({
       where: { id },
-      data: { status: nextStatus },
+      data: {
+        status: nextStatus,
+        ...(resumeStats && (campaign.stats as Record<string, unknown> | null)?.pauseReason
+          ? { stats: resumeStats as Prisma.InputJsonValue }
+          : {}),
+      },
     });
+    const updated = quotaInfo ? Object.assign(updatedRow, { quota: quotaInfo }) : updatedRow;
 
     if (nextStatus === 'Running') {
       enqueueCampaignJob({
@@ -1312,6 +1373,7 @@ export class CampaignsService {
 
     let sentCount = 0;
     let failedCount = 0;
+    let quotaPaused = false;
 
     for (const recipient of pendingRecipients) {
       // Fix 3: Atomic row-level claim with timestamped lease for crash recovery
@@ -1458,6 +1520,23 @@ export class CampaignsService {
             errorReason: null,
           },
         });
+      } else if (dispatchRes.errorCode === 'QUOTA_EXHAUSTED') {
+        // Monthly quota ran out: keep this recipient (and all remaining ones) Pending and pause
+        // the campaign so nothing is discarded; it resumes once quota is available again.
+        quotaPaused = true;
+        await prisma.campaignRecipient.update({
+          where: { id: recipient.id },
+          data: { status: 'Pending', errorReason: null },
+        });
+        if (typeof prisma.campaign.updateMany === 'function') {
+          await prisma.campaign.updateMany({
+            where: { id: campaign.id, status: 'Running' },
+            data: { status: 'Paused' },
+          });
+        } else {
+          await prisma.campaign.update({ where: { id: campaign.id }, data: { status: 'Paused' } });
+        }
+        break;
       } else {
         failedCount += 1;
         await prisma.campaignRecipient.update({
@@ -1524,6 +1603,13 @@ export class CampaignsService {
       failed: totalFailed,
       pending: remainingPending,
       outcome,
+      ...(quotaPaused
+        ? {
+            pauseReason: QUOTA_PAUSE_REASON,
+            pauseMessage:
+              'Paused: monthly message quota exhausted. Unsent recipients are kept and will resume when the quota is increased or the next billing month starts.',
+          }
+        : {}),
     };
 
     const updatedCampaign = await prisma.campaign.update({
