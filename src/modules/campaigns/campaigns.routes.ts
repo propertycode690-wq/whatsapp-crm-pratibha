@@ -22,11 +22,7 @@ export function createCampaignsRouter(options: CreateCampaignsRouterOptions = {}
   const authenticate = createAuthenticateJwt(env);
 
   const router = Router();
-  router.use(
-    authenticate,
-    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
-    enforceTenantScope()
-  );
+  router.use(authenticate);
 
   const testSendLimiter = createRateLimiter({
     name: 'campaign-test-send',
@@ -35,6 +31,33 @@ export function createCampaignsRouter(options: CreateCampaignsRouterOptions = {}
     env,
     keyGenerator: (req) => req.tenantCustomerId || req.user?.userId || req.ip || 'unknown',
   });
+
+  // Failed contacts visibility is permitted for Super Admin, Customer Admin, and Agent (tenant-scoped)
+  router.get(
+    '/failed-recipients',
+    requireDashboardTiers(
+      DASHBOARD_TIERS.SUPER_ADMIN,
+      DASHBOARD_TIERS.CUSTOMER_ADMIN,
+      DASHBOARD_TIERS.AGENT
+    ),
+    enforceTenantScope(),
+    asyncHandler(controller.listFailedRecipients)
+  );
+  router.get(
+    '/:id/failed-recipients',
+    requireDashboardTiers(
+      DASHBOARD_TIERS.SUPER_ADMIN,
+      DASHBOARD_TIERS.CUSTOMER_ADMIN,
+      DASHBOARD_TIERS.AGENT
+    ),
+    enforceTenantScope(),
+    asyncHandler(controller.listCampaignFailedRecipients)
+  );
+
+  router.use(
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    enforceTenantScope()
+  );
 
   router.get('/', asyncHandler(controller.list));
   router.post('/estimate', asyncHandler(controller.estimate));

@@ -1,7 +1,8 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { PrismaClient } from '@prisma/client';
-import { ForbiddenError, UnauthorizedError } from '../common/errors/AppError';
+import { ForbiddenError, SubscriptionExpiredError, UnauthorizedError } from '../common/errors/AppError';
 import { getPrismaClient } from '../config/database';
+import { isSubscriptionExpired } from '../modules/subscriptions/subscription.utils';
 import { hashApiKey } from '../modules/ingest/ingest.service';
 
 export interface ApiKeyContext {
@@ -59,7 +60,7 @@ export function createAuthenticateApiKey(getPrisma: () => PrismaClient = getPris
       const [customer, license] = await Promise.all([
         prisma.customer.findFirst({
           where: { id: keyRecord.customerId, deletedAt: null },
-          select: { id: true, status: true },
+          select: { id: true, status: true, subscriptionExpiresAt: true },
         }),
         prisma.integrationLicense.findUnique({
           where: { customerId: keyRecord.customerId },
@@ -69,6 +70,11 @@ export function createAuthenticateApiKey(getPrisma: () => PrismaClient = getPris
 
       if (!customer || customer.status !== 'Active') {
         next(new ForbiddenError('Workspace is inactive or suspended'));
+        return;
+      }
+
+      if (isSubscriptionExpired(customer.subscriptionExpiresAt)) {
+        next(new SubscriptionExpiredError());
         return;
       }
 

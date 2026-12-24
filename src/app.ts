@@ -34,6 +34,7 @@ import { createHealthRouter, type ReadinessChecker } from './routes/health.route
 import { createApiV1Router } from './routes/index';
 
 export interface CreateAppOptions {
+  subscriptionService?: import('./modules/subscriptions/subscription.service').SubscriptionService;
   env?: AppEnv;
   checkReadiness?: ReadinessChecker;
   authService?: AuthService;
@@ -48,6 +49,7 @@ export interface CreateAppOptions {
   notificationsService?: NotificationsService;
   settingsService?: SettingsService;
   conversationsService?: ConversationsService;
+  handoverService?: import('./modules/handover/handover.service').HandoverService;
   templatesService?: TemplatesService;
   campaignsService?: CampaignsService;
   automationsService?: AutomationsService;
@@ -113,6 +115,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
     env.API_PREFIX,
     createApiV1Router({
       env,
+      subscriptionService: options.subscriptionService,
       authService: options.authService,
       customersService: options.customersService,
       usersService: options.usersService,
@@ -125,6 +128,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
       notificationsService: options.notificationsService,
       settingsService: options.settingsService,
       conversationsService: options.conversationsService,
+      handoverService: options.handoverService,
       templatesService: options.templatesService,
       campaignsService: options.campaignsService,
       automationsService: options.automationsService,

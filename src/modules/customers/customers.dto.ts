@@ -1,6 +1,16 @@
 import { z } from 'zod';
 import { paginationQuerySchema } from '../../common/utils/pagination';
 
+const isoDateField = z
+  .string()
+  .trim()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected date as YYYY-MM-DD')
+  .refine((v) => {
+    const [y, m, d] = v.split('-').map(Number);
+    const dt = new Date(Date.UTC(y!, m! - 1, d!));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m! - 1 && dt.getUTCDate() === d;
+  }, 'Invalid calendar date');
+
 export const planTierEnum = z.enum(['Starter', 'Growth', 'Pro', 'Enterprise']);
 export const customerStatusEnum = z.enum(['Active', 'Inactive', 'Suspended']);
 
@@ -29,8 +39,15 @@ export const createCustomerDtoSchema = z
     country: z.string().trim().max(64).optional(),
     activeSeats: z.coerce.number().int().min(1).max(1000).default(1),
     monthlyQuota: z.coerce.number().int().min(100).max(10000000).default(1000),
+    subscriptionStartDate: isoDateField.optional(),
+    subscriptionDurationMonths: z.coerce.number().int().min(1).max(120).optional(),
+    contractAmount: z.coerce.number().min(0).max(9999999999).optional(),
   })
-  .strict();
+  .strict()
+  .refine((v) => !v.subscriptionStartDate || v.subscriptionDurationMonths !== undefined, {
+    message: 'subscriptionDurationMonths is required when subscriptionStartDate is provided',
+    path: ['subscriptionDurationMonths'],
+  });
 
 export const updateCustomerDtoSchema = z
   .object({
@@ -45,11 +62,21 @@ export const updateCustomerDtoSchema = z
     country: z.string().trim().max(64).nullable().optional(),
     activeSeats: z.coerce.number().int().min(1).max(1000).optional(),
     monthlyQuota: z.coerce.number().int().min(100).max(10000000).optional(),
+    subscriptionStartDate: isoDateField.optional(),
+    subscriptionDurationMonths: z.coerce.number().int().min(1).max(120).optional(),
+    contractAmount: z.coerce.number().min(0).max(9999999999).optional(),
   })
   .strict()
   .refine((val) => Object.keys(val).length > 0, {
     message: 'At least one field must be provided to update customer',
   });
+
+export const renewSubscriptionDtoSchema = z
+  .object({
+    extendMonths: z.coerce.number().int().min(1).max(120),
+    contractAmount: z.coerce.number().min(0).max(9999999999).optional(),
+  })
+  .strict();
 
 export const updateCustomerStatusDtoSchema = z
   .object({
@@ -63,6 +90,7 @@ export const updateCustomerResellingDtoSchema = z
   })
   .strict();
 
+export type RenewSubscriptionDto = z.infer<typeof renewSubscriptionDtoSchema>;
 export type ListCustomersQuery = z.infer<typeof listCustomersQuerySchema>;
 export type CreateCustomerDto = z.infer<typeof createCustomerDtoSchema>;
 export type UpdateCustomerDto = z.infer<typeof updateCustomerDtoSchema>;

@@ -5,6 +5,7 @@ import {
   normalizeWhatsAppRecipient,
 } from '../../common/services/metaGraphClient';
 import { decryptSecret } from '../../common/utils/crypto';
+import { sanitizeProviderErrorReason } from '../../common/utils/errorSanitizer';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { realtimeEmitter } from '../../realtime/socket';
@@ -165,7 +166,7 @@ export class WhatsAppDispatchService {
     const failMessage = async (reason: string) => {
       const updated = await prisma.message.update({
         where: { id: msg.id },
-        data: { status: 'failed', errorReason: reason.slice(0, 255) },
+        data: { status: 'failed', errorReason: sanitizeProviderErrorReason(reason) },
       });
       realtimeEmitter.emitToTenant(msg.customerId, 'conversation:message', updated);
     };
@@ -440,15 +441,18 @@ export class WhatsAppDispatchService {
         .catch(() => {});
     }
 
-    const reason =
+    const reason = sanitizeProviderErrorReason(
+      lastErr,
       lastErr instanceof MetaGraphError
-        ? lastErr.message
-        : lastErr instanceof Error
-        ? lastErr.message
-        : 'Meta Graph API send failed';
+        ? {
+            code: lastErr.metaCode ?? lastErr.statusCode,
+            fallback: 'Meta Graph API send failed',
+          }
+        : { fallback: 'Meta Graph API send failed' }
+    );
     const failed = await prisma.message.update({
       where: { id: msgRecord.id },
-      data: { status: 'failed', errorReason: reason.slice(0, 255) },
+      data: { status: 'failed', errorReason: reason },
     });
     realtimeEmitter.emitToTenant(params.customerId, 'conversation:message', failed);
     return {

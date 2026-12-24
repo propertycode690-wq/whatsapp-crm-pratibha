@@ -7,10 +7,13 @@ import { enforceTenantScope } from '../../middleware/enforceTenantScope';
 import { createRateLimiter } from '../../middleware/rateLimit';
 import { ConversationsController } from './conversations.controller';
 import { ConversationsService } from './conversations.service';
+import { registerHandoverRoutes } from '../handover/handover.routes';
+import { HandoverService } from '../handover/handover.service';
 
 export interface CreateConversationsRouterOptions {
   env?: AppEnv;
   conversationsService?: ConversationsService;
+  handoverService?: HandoverService;
 }
 
 export function createConversationsRouter(
@@ -39,6 +42,7 @@ export function createConversationsRouter(
   router.patch('/:id', asyncHandler(controller.update));
   router.get('/:id/messages', asyncHandler(controller.listMessages));
   router.post('/:id/messages', outboundMessageLimiter, asyncHandler(controller.sendMessage));
+  registerHandoverRoutes(router, options.handoverService ?? new HandoverService(getPrismaClient));
 
   return router;
 }

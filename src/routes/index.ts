@@ -62,7 +62,13 @@ import type { IngestService } from '../modules/ingest/ingest.service';
 import { createExternalContactsRouter } from '../modules/external-contacts/externalContacts.routes';
 import type { ExternalContactsService } from '../modules/external-contacts/externalContacts.service';
 
+import { SubscriptionService } from "../modules/subscriptions/subscription.service";
+import { createEnforceSubscription } from "../middleware/enforceSubscription";
+import { getPrismaClient } from "../config/database";
+import { getEnv } from "../config/env";
+
 export interface CreateApiV1RouterOptions {
+  subscriptionService?: SubscriptionService;
   env?: AppEnv;
   authService?: AuthService;
   customersService?: CustomersService;
@@ -76,6 +82,7 @@ export interface CreateApiV1RouterOptions {
   notificationsService?: NotificationsService;
   settingsService?: SettingsService;
   conversationsService?: ConversationsService;
+  handoverService?: import('../modules/handover/handover.service').HandoverService;
   templatesService?: TemplatesService;
   campaignsService?: CampaignsService;
   automationsService?: AutomationsService;
@@ -91,6 +98,18 @@ export interface CreateApiV1RouterOptions {
 
 export function createApiV1Router(options: CreateApiV1RouterOptions = {}): Router {
   const router = Router();
+
+  // Subscription expiry guard (DB-backed, applies to every tenant-user JWT request).
+  // Test apps with fully mocked services opt in by passing subscriptionService.
+  const resolvedEnv = options.env ?? getEnv();
+  if (options.subscriptionService || resolvedEnv.NODE_ENV !== 'test') {
+    router.use(
+      createEnforceSubscription(
+        options.subscriptionService ?? new SubscriptionService(getPrismaClient),
+        resolvedEnv
+      )
+    );
+  }
 
   router.get('/', (_req, res) => {
     sendSuccess(res, {
@@ -142,6 +161,7 @@ export function createApiV1Router(options: CreateApiV1RouterOptions = {}): Route
   router.use(
     '/conversations',
     createConversationsRouter({
+      handoverService: options.handoverService,
       env: options.env,
       conversationsService: options.conversationsService,
     })

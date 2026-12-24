@@ -1,11 +1,18 @@
 import crypto from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
-import { ConflictError, NotFoundError } from '../../common/errors/AppError';
+import { BadRequestError, ConflictError, NotFoundError } from '../../common/errors/AppError';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { hashPassword } from '../../common/utils/password';
 import { getPrismaClient } from '../../config/database';
+import { SubscriptionService } from '../subscriptions/subscription.service';
+import {
+  buildSubscriptionFields,
+  parseIsoDateUtc,
+  startOfTodayUtc,
+} from '../subscriptions/subscription.utils';
 import type {
   CreateCustomerDto,
+  RenewSubscriptionDto,
   ListCustomersQuery,
   UpdateCustomerDto,
   UpdateCustomerResellingDto,
@@ -155,6 +162,14 @@ export class CustomersService {
         .replace(/^-|-$/g, '')
         .slice(0, 40) || 'ws'}-${crypto.randomBytes(3).toString('hex')}`;
 
+    const subscriptionData =
+      dto.subscriptionDurationMonths !== undefined
+        ? buildSubscriptionFields(
+            dto.subscriptionStartDate ? parseIsoDateUtc(dto.subscriptionStartDate) : startOfTodayUtc(),
+            dto.subscriptionDurationMonths
+          )
+        : {};
+
     return prisma.$transaction(async (tx) => {
       const customer = await tx.customer.create({
         data: {
@@ -171,6 +186,8 @@ export class CustomersService {
           country: dto.country,
           activeSeats: dto.activeSeats,
           monthlyQuota: dto.monthlyQuota,
+          ...subscriptionData,
+          ...(dto.contractAmount !== undefined ? { contractAmount: dto.contractAmount } : {}),
         },
       });
 
@@ -204,6 +221,8 @@ export class CustomersService {
             companyName: customer.companyName,
             planTier: customer.planTier,
             status: customer.status,
+            subscriptionExpiresAt: customer.subscriptionExpiresAt?.toISOString() ?? null,
+            contractAmount: customer.contractAmount?.toString() ?? null,
           },
         },
       });
@@ -216,10 +235,32 @@ export class CustomersService {
     const prisma = this.getPrisma();
     const existing = await this.getById(id);
 
+    const touchesSchedule =
+      dto.subscriptionStartDate !== undefined || dto.subscriptionDurationMonths !== undefined;
+    let subscriptionData: Record<string, unknown> = {};
+    if (touchesSchedule) {
+      const duration = dto.subscriptionDurationMonths ?? existing.subscriptionDurationMonths;
+      const start = dto.subscriptionStartDate
+        ? parseIsoDateUtc(dto.subscriptionStartDate)
+        : existing.subscriptionStartDate ?? startOfTodayUtc();
+      if (!duration) {
+        throw new BadRequestError('subscriptionDurationMonths is required to set a subscription');
+      }
+      subscriptionData = {
+        ...buildSubscriptionFields(start, duration),
+        // schedule changed => new expiry event, notifications may fire again
+        subscriptionReminderSentAt: null,
+        subscriptionExpiredNotifiedAt: null,
+      };
+    }
+    const touchesSubscription = touchesSchedule || dto.contractAmount !== undefined;
+
     return prisma.$transaction(async (tx) => {
       const updated = await tx.customer.update({
         where: { id },
         data: {
+          ...subscriptionData,
+          ...(dto.contractAmount !== undefined ? { contractAmount: dto.contractAmount } : {}),
           ...(dto.companyName !== undefined ? { companyName: dto.companyName } : {}),
           ...(dto.contactPerson !== undefined ? { contactPerson: dto.contactPerson } : {}),
           ...(dto.email !== undefined ? { email: dto.email.trim().toLowerCase() } : {}),
@@ -248,8 +289,40 @@ export class CustomersService {
         },
       });
 
+      if (touchesSubscription) {
+        await tx.auditLog.create({
+          data: {
+            customerId: id,
+            actorUserId: actor.userId,
+            action: 'CUSTOMER_SUBSCRIPTION_SET',
+            resourceType: 'Customer',
+            resourceId: id,
+            ipAddress: actor.ipAddress?.slice(0, 64),
+            userAgent: actor.userAgent?.slice(0, 255),
+            beforeState: {
+              subscriptionExpiresAt: existing.subscriptionExpiresAt?.toISOString() ?? null,
+              subscriptionDurationMonths: existing.subscriptionDurationMonths ?? null,
+              contractAmount: existing.contractAmount?.toString() ?? null,
+            },
+            afterState: {
+              subscriptionExpiresAt: updated.subscriptionExpiresAt?.toISOString() ?? null,
+              subscriptionDurationMonths: updated.subscriptionDurationMonths ?? null,
+              contractAmount: updated.contractAmount?.toString() ?? null,
+            },
+          },
+        });
+      }
+
       return updated;
     });
+  }
+
+  async renewSubscription(id: string, dto: RenewSubscriptionDto, actor: ActorContext) {
+    return new SubscriptionService(this.getPrisma).renew(id, dto, actor);
+  }
+
+  async subscriptionHistory(id: string) {
+    return new SubscriptionService(this.getPrisma).history(id);
   }
 
   async updateStatus(id: string, dto: UpdateCustomerStatusDto, actor: ActorContext) {

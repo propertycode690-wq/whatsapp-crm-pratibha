@@ -4,6 +4,7 @@ import {
   TelegramBotError,
 } from '../../common/services/telegramBotClient';
 import { decryptSecret } from '../../common/utils/crypto';
+import { sanitizeProviderErrorReason } from '../../common/utils/errorSanitizer';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { getRedisClient } from '../../config/redis';
@@ -514,13 +515,20 @@ export class TelegramDispatchService {
           },
         });
       } else {
-        const reason =
-          finalError instanceof Error ? finalError.message : 'Telegram message send failed';
+        const reason = sanitizeProviderErrorReason(
+          finalError,
+          finalError instanceof TelegramBotError
+            ? {
+                code: finalError.telegramErrorCode ?? finalError.statusCode,
+                fallback: 'Telegram message send failed',
+              }
+            : { fallback: 'Telegram message send failed' }
+        );
         await prisma.campaignRecipient.update({
           where: { id: recipient.id },
           data: {
             status: 'Failed',
-            errorReason: reason.slice(0, 255),
+            errorReason: reason,
           },
         });
       }
@@ -599,12 +607,20 @@ export class TelegramDispatchService {
       });
       realtimeEmitter.emitToTenant(conv.customerId, 'conversation:message', updatedMsg);
     } catch (err) {
-      const reason = err instanceof Error ? err.message : 'Telegram sendMessage failed';
+      const reason = sanitizeProviderErrorReason(
+        err,
+        err instanceof TelegramBotError
+          ? {
+              code: err.telegramErrorCode ?? err.statusCode,
+              fallback: 'Telegram sendMessage failed',
+            }
+          : { fallback: 'Telegram sendMessage failed' }
+      );
       const failedMsg = await prisma.message.update({
         where: { id: message.id },
         data: {
           status: 'failed',
-          errorReason: reason.slice(0, 500),
+          errorReason: reason,
         },
       });
       realtimeEmitter.emitToTenant(conv.customerId, 'conversation:message', failedMsg);

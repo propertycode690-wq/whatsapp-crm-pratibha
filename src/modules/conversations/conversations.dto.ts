@@ -8,6 +8,7 @@ export const listConversationsQuerySchema = paginationQuerySchema.extend({
   customerId: z.string().uuid().optional(),
   channel: channelTypeEnum.optional(),
   assignedTo: z.string().uuid().optional(),
+  handoverStatus: z.enum(['Pending', 'Assigned']).optional(),
 });
 
 export const conversationIdParamsSchema = z.object({

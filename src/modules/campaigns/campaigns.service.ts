@@ -2,6 +2,11 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { buildPaginationMeta } from '../../common/utils/pagination';
+import {
+  DEFAULT_FAILURE_REASON,
+  extractErrorCodeFromReason,
+  sanitizeProviderErrorReason,
+} from '../../common/utils/errorSanitizer';
 import { getPrismaClient } from '../../config/database';
 import { enqueueCampaignJob } from '../../queues';
 import { realtimeEmitter } from '../../realtime/socket';
@@ -19,6 +24,7 @@ import type {
   EstimateCampaignCostDto,
   ImportAudienceCsvDto,
   ListCampaignsQuery,
+  ListFailedRecipientsQuery,
   TestSendCampaignDto,
   UpdateCampaignDto,
 } from './campaigns.dto';
@@ -80,8 +86,58 @@ export class CampaignsService {
       prisma.campaign.count({ where }),
     ]);
 
+    const campaignIds = items.map((c) => c.id);
+    const failedRows =
+      campaignIds.length > 0 &&
+      typeof (prisma as unknown as { campaignRecipient?: { findMany?: unknown } })
+        .campaignRecipient?.findMany === 'function'
+        ? await prisma.campaignRecipient.findMany({
+            where: {
+              campaignId: { in: campaignIds },
+              status: 'Failed',
+            },
+            select: {
+              campaignId: true,
+              errorReason: true,
+            },
+            take: 500,
+          })
+        : [];
+
+    const reasonByCampaign = new Map<string, string>();
+    for (const row of failedRows) {
+      if (reasonByCampaign.has(row.campaignId)) continue;
+      if (row.errorReason && !row.errorReason.startsWith('__CLAIMING__')) {
+        reasonByCampaign.set(row.campaignId, sanitizeProviderErrorReason(row.errorReason));
+      }
+    }
+
+    const getFailedCountFromStats = (stats: unknown): number =>
+      stats &&
+      typeof stats === 'object' &&
+      typeof (stats as Record<string, unknown>).failed === 'number'
+        ? ((stats as Record<string, unknown>).failed as number)
+        : 0;
+
+    const enrichedItems = items.map((item) => {
+      const failedCount = getFailedCountFromStats(item.stats);
+      const hasFailures = failedCount > 0 || reasonByCampaign.has(item.id);
+      if (!hasFailures) {
+        return { ...item, failureSummary: null };
+      }
+      const reason = reasonByCampaign.get(item.id) ?? DEFAULT_FAILURE_REASON;
+      return {
+        ...item,
+        failureSummary: {
+          reason,
+          errorCode: extractErrorCodeFromReason(reason),
+          failedCount,
+        },
+      };
+    });
+
     return {
-      items,
+      items: enrichedItems,
       meta: buildPaginationMeta(total, query.page, query.limit),
     };
   }
@@ -107,7 +163,151 @@ export class CampaignsService {
     if (!campaign) {
       throw new NotFoundError('Campaign not found');
     }
-    return campaign;
+
+    const recipients = (campaign.recipients ?? []).map((r) => {
+      if (r.status !== 'Failed') {
+        return { ...r, errorCode: null };
+      }
+      const reason = r.errorReason
+        ? sanitizeProviderErrorReason(r.errorReason)
+        : DEFAULT_FAILURE_REASON;
+      return {
+        ...r,
+        errorReason: reason,
+        errorCode: extractErrorCodeFromReason(reason),
+      };
+    });
+
+    const firstFailed = recipients.find((r) => r.status === 'Failed');
+    const statsFailedCount =
+      campaign.stats &&
+      typeof campaign.stats === 'object' &&
+      typeof (campaign.stats as Record<string, unknown>).failed === 'number'
+        ? ((campaign.stats as Record<string, unknown>).failed as number)
+        : 0;
+    const failedCount = Math.max(
+      statsFailedCount,
+      recipients.filter((r) => r.status === 'Failed').length
+    );
+    const failureSummary =
+      failedCount > 0 || firstFailed
+        ? {
+            reason: firstFailed?.errorReason ?? DEFAULT_FAILURE_REASON,
+            errorCode: firstFailed?.errorCode ?? null,
+            failedCount,
+          }
+        : null;
+
+    return {
+      ...campaign,
+      recipients,
+      failureSummary,
+    };
+  }
+
+  async listFailedRecipients(query: ListFailedRecipientsQuery, actor: CampaignActorContext) {
+    const prisma = this.getPrisma();
+    const effectiveCustomerId =
+      actor.role === ACTIVE_ROLES.SUPER_ADMIN
+        ? query.customerId
+        : actor.tenantCustomerId ?? undefined;
+
+    if (actor.role !== ACTIVE_ROLES.SUPER_ADMIN && !effectiveCustomerId) {
+      return {
+        items: [],
+        meta: buildPaginationMeta(0, query.page, query.limit),
+      };
+    }
+
+    if (query.campaignId) {
+      const ownedCampaign = await prisma.campaign.findFirst({
+        where: {
+          id: query.campaignId,
+          deletedAt: null,
+          ...(effectiveCustomerId ? { customerId: effectiveCustomerId } : {}),
+        },
+        select: { id: true },
+      });
+      if (!ownedCampaign) {
+        throw new NotFoundError('Campaign not found');
+      }
+    }
+
+    const search = query.search?.trim();
+    const where: Prisma.CampaignRecipientWhereInput = {
+      status: 'Failed',
+      ...(effectiveCustomerId ? { customerId: effectiveCustomerId } : {}),
+      ...(query.campaignId ? { campaignId: query.campaignId } : {}),
+      campaign: {
+        deletedAt: null,
+        ...(effectiveCustomerId ? { customerId: effectiveCustomerId } : {}),
+      },
+      ...(search
+        ? {
+            OR: [
+              { name: { contains: search, mode: 'insensitive' } },
+              { phone: { contains: search, mode: 'insensitive' } },
+              { errorReason: { contains: search, mode: 'insensitive' } },
+              { campaign: { name: { contains: search, mode: 'insensitive' } } },
+            ],
+          }
+        : {}),
+    };
+
+    const skip = (query.page - 1) * query.limit;
+    const [rows, total] = await Promise.all([
+      prisma.campaignRecipient.findMany({
+        where,
+        skip,
+        take: query.limit,
+        orderBy: [{ campaign: { createdAt: 'desc' } }, { name: 'asc' }],
+        select: {
+          id: true,
+          campaignId: true,
+          customerId: true,
+          name: true,
+          phone: true,
+          status: true,
+          errorReason: true,
+          sentAt: true,
+          campaign: {
+            select: {
+              id: true,
+              name: true,
+              channel: true,
+              status: true,
+              createdAt: true,
+              completedAt: true,
+            },
+          },
+        },
+      }),
+      prisma.campaignRecipient.count({ where }),
+    ]);
+
+    const items = rows.map((row) => {
+      const reason = row.errorReason
+        ? sanitizeProviderErrorReason(row.errorReason)
+        : DEFAULT_FAILURE_REASON;
+      return {
+        id: row.id,
+        campaignId: row.campaignId,
+        customerId: row.customerId,
+        contactName: row.name,
+        phone: row.phone,
+        campaignName: row.campaign.name,
+        channel: row.campaign.channel,
+        status: row.status,
+        errorReason: reason,
+        errorCode: extractErrorCodeFromReason(reason),
+        failedAt: row.sentAt ?? row.campaign.completedAt ?? row.campaign.createdAt,
+      };
+    });
+
+    return {
+      items,
+      meta: buildPaginationMeta(total, query.page, query.limit),
+    };
   }
 
   private async filterOptedInRecipients(
@@ -256,18 +456,151 @@ export class CampaignsService {
     };
   }
 
+  private async resolveGroupRecipients(
+    customerId: string,
+    groupIds: string[],
+    channel: 'WhatsApp' | 'Telegram'
+  ) {
+    const prisma = this.getPrisma();
+    const uniqueGroupIds = Array.from(new Set(groupIds));
+    if (uniqueGroupIds.length === 0) {
+      throw new BadRequestError('At least one contact group must be selected');
+    }
+
+    const ownedGroups = await prisma.contactGroup.findMany({
+      where: {
+        id: { in: uniqueGroupIds },
+        customerId,
+      },
+      select: { id: true, name: true },
+    });
+
+    if (ownedGroups.length !== uniqueGroupIds.length) {
+      throw new BadRequestError(
+        'One or more selected contact groups were not found or belong to another workspace'
+      );
+    }
+
+    const memberships = await prisma.contactGroupMember.findMany({
+      where: {
+        customerId,
+        groupId: { in: uniqueGroupIds },
+        contact: {
+          customerId,
+          deletedAt: null,
+        },
+      },
+      select: {
+        contactId: true,
+        contact: {
+          select: {
+            id: true,
+            name: true,
+            phone: true,
+            channel: true,
+            consentStatus: true,
+          },
+        },
+      },
+    });
+
+    const uniqueByContactId = new Map<
+      string,
+      { id: string; name: string; phone: string; channel: string; consentStatus: string }
+    >();
+    for (const m of memberships) {
+      if (!m.contact || uniqueByContactId.has(m.contact.id)) continue;
+      uniqueByContactId.set(m.contact.id, m.contact);
+    }
+
+    const rawMembershipCount = memberships.length;
+    const uniqueContactCount = uniqueByContactId.size;
+    const duplicatesRemoved = Math.max(0, rawMembershipCount - uniqueContactCount);
+
+    if (channel === 'Telegram') {
+      const convModel = (prisma as unknown as {
+        conversation?: {
+          findMany?: (args: unknown) => Promise<Array<{ externalContactId: string; optedOut: boolean }>>;
+        };
+      }).conversation;
+      const convs =
+        typeof convModel?.findMany === 'function'
+          ? await convModel
+              .findMany({
+                where: { customerId, channel: 'Telegram' },
+                select: { externalContactId: true, optedOut: true },
+              })
+              .catch(() => [])
+          : [];
+      const optedOutChatIds = new Set<string>();
+      for (const conv of convs) {
+        if (conv.optedOut) {
+          const cid = conv.externalContactId.replace(/^tg:/i, '').trim();
+          if (cid) optedOutChatIds.add(cid);
+        }
+      }
+
+      const seenChatIds = new Set<string>();
+      const eligible: Array<{ name: string; phone: string }> = [];
+      for (const contact of uniqueByContactId.values()) {
+        if (contact.consentStatus !== 'Opted_In') continue;
+        const chatId = contact.phone.replace(/^tg:/i, '').trim();
+        if (!chatId || optedOutChatIds.has(chatId) || seenChatIds.has(chatId)) continue;
+        seenChatIds.add(chatId);
+        eligible.push({ name: contact.name, phone: chatId });
+      }
+
+      return {
+        groupNames: ownedGroups.map((g) => g.name),
+        rawMembershipCount,
+        uniqueContactCount,
+        duplicatesRemoved,
+        eligibleCount: eligible.length,
+        ineligibleCount: Math.max(0, uniqueContactCount - eligible.length),
+        recipients: eligible,
+      };
+    }
+
+    const seenPhones = new Set<string>();
+    const optedInCandidates: Array<{ name: string; phone: string }> = [];
+    for (const contact of uniqueByContactId.values()) {
+      if (contact.consentStatus !== 'Opted_In') continue;
+      const normalizedPhone = normalizePhoneE164(contact.phone) || contact.phone;
+      if (!normalizedPhone || seenPhones.has(normalizedPhone)) continue;
+      seenPhones.add(normalizedPhone);
+      optedInCandidates.push({ name: contact.name, phone: normalizedPhone });
+    }
+
+    const { eligible } = await this.filterOptedInRecipients(customerId, optedInCandidates);
+    return {
+      groupNames: ownedGroups.map((g) => g.name),
+      rawMembershipCount,
+      uniqueContactCount,
+      duplicatesRemoved,
+      eligibleCount: eligible.length,
+      ineligibleCount: Math.max(0, uniqueContactCount - eligible.length),
+      recipients: eligible,
+    };
+  }
+
   async estimateCost(dto: EstimateCampaignCostDto, actor: CampaignActorContext) {
     const prisma = this.getPrisma();
     const customerId = this.resolveCustomerId(dto.customerId, actor);
 
-    const segResult = dto.segment
-      ? await this.resolveSegmentRecipients(customerId, dto.segment)
+    const groupResult = dto.groupIds?.length
+      ? await this.resolveGroupRecipients(customerId, dto.groupIds, dto.channel)
       : null;
 
-    const recipientCount =
-      segResult && dto.recipientsCount === undefined
-        ? segResult.optedInCount
-        : (dto.recipientsCount ?? 0);
+    const segResult =
+      !groupResult && dto.segment
+        ? await this.resolveSegmentRecipients(customerId, dto.segment)
+        : null;
+
+    const recipientCount = groupResult
+      ? groupResult.eligibleCount
+      : segResult && dto.recipientsCount === undefined
+      ? segResult.optedInCount
+      : (dto.recipientsCount ?? 0);
 
     const template = dto.templateId
       ? await prisma.whatsAppTemplate.findFirst({
@@ -291,9 +624,11 @@ export class CampaignsService {
     const walletBalance = Number(customer?.walletBalance ?? 0);
 
     return {
-      totalMatching: segResult?.matchedCount ?? recipientCount,
+      totalMatching: groupResult?.uniqueContactCount ?? segResult?.matchedCount ?? recipientCount,
       optedInCount: recipientCount,
-      suppressedCount: segResult?.suppressedCount ?? 0,
+      suppressedCount: groupResult?.ineligibleCount ?? segResult?.suppressedCount ?? 0,
+      duplicatesRemoved: groupResult?.duplicatesRemoved ?? 0,
+      rawMembershipCount: groupResult?.rawMembershipCount ?? recipientCount,
       pricingCategory,
       unitPrice,
       estimatedTotalCost,
@@ -471,8 +806,26 @@ export class CampaignsService {
     const prisma = this.getPrisma();
     const customerId = this.resolveCustomerId(dto.customerId, actor);
     let recipients = dto.recipients ?? [];
+    let resolvedGroupNames: string[] = [];
 
-    if (dto.channel === 'Telegram') {
+    if (dto.groupIds?.length) {
+      const groupResult = await this.resolveGroupRecipients(
+        customerId,
+        dto.groupIds,
+        dto.channel
+      );
+      recipients = groupResult.recipients;
+      resolvedGroupNames = groupResult.groupNames;
+      if (dto.channel === 'Telegram') {
+        const text = dto.description?.trim() ?? '';
+        if (!text) {
+          throw new BadRequestError('Telegram broadcast message text is required');
+        }
+        if (text.length > 4096) {
+          throw new BadRequestError('Telegram broadcast message cannot exceed 4096 characters');
+        }
+      }
+    } else if (dto.channel === 'Telegram') {
       const text = dto.description?.trim() ?? '';
       if (!text) {
         throw new BadRequestError('Telegram broadcast message text is required');
@@ -480,7 +833,10 @@ export class CampaignsService {
       if (text.length > 4096) {
         throw new BadRequestError('Telegram broadcast message cannot exceed 4096 characters');
       }
-      const explicitMode =
+      if (dto.telegramAudienceMode === 'GROUPS') {
+        throw new BadRequestError('At least one contact group must be selected');
+      }
+      const explicitMode: 'ALL_OPTED_IN' | 'SELECTED' | undefined =
         dto.telegramAudienceMode ??
         (dto.audienceSource === 'ALL_OPTED_IN' || dto.audienceSource === 'SELECTED'
           ? dto.audienceSource
@@ -511,8 +867,17 @@ export class CampaignsService {
           type: dto.type,
           status: dto.scheduledFor ? 'Scheduled' : 'Draft',
           audienceSource: dto.audienceSource,
-          audienceGroupName: dto.audienceGroupName ?? dto.segment?.groupName ?? null,
-          variableMappings: (dto.variableMappings ?? (dto.segment ? { segment: dto.segment } : null)) as Prisma.InputJsonValue,
+          audienceGroupName:
+            dto.audienceGroupName ??
+            (resolvedGroupNames.length > 0
+              ? resolvedGroupNames.join(', ').slice(0, 128)
+              : dto.segment?.groupName ?? null),
+          variableMappings: (dto.variableMappings ??
+            (dto.groupIds?.length
+              ? { groupIds: dto.groupIds }
+              : dto.segment
+              ? { segment: dto.segment }
+              : null)) as Prisma.InputJsonValue,
           totalRecipients: recipients.length,
           scheduledFor: dto.scheduledFor ?? null,
           timezone: dto.timezone ?? null,
@@ -1099,7 +1464,9 @@ export class CampaignsService {
           where: { id: recipient.id },
           data: {
             status: 'Failed',
-            errorReason: (dispatchRes.errorReason || 'Dispatch failed').slice(0, 255),
+            errorReason: sanitizeProviderErrorReason(dispatchRes.errorReason, {
+              fallback: 'Dispatch failed',
+            }),
           },
         });
       }

@@ -2,6 +2,8 @@ import http from 'node:http';
 import { createApp } from './app';
 import { MetaGraphClient } from './common/services/metaGraphClient';
 import { decryptSecret } from './common/utils/crypto';
+import { HandoverService } from './modules/handover/handover.service';
+import { SubscriptionService } from './modules/subscriptions/subscription.service';
 import { disconnectDatabase, getPrismaClient } from './config/database';
 import { getEnv } from './config/env';
 import { createLogger } from './config/logger';
@@ -377,12 +379,20 @@ const server = http.createServer(app);
 
 initSocketServer(server, env, logger);
 
+const subscriptionService = new SubscriptionService(getPrismaClient);
+const handoverService = new HandoverService(getPrismaClient);
 const schedulerTimer = setInterval(() => {
   campaignsService.runDueScheduledCampaigns().catch((err) => {
     logger.warn({ err }, 'Scheduled campaign poller error');
   });
   automationsService.processDueScheduledJobs().catch((err) => {
     logger.warn({ err }, 'Scheduled automation poller error');
+  });
+  handoverService.runUnassignedReminders().catch((err) => {
+    logger.warn({ err }, 'Handover reminder sweep error');
+  });
+  subscriptionService.runExpirySweep().catch((err) => {
+    logger.warn({ err }, 'Subscription expiry sweep error');
   });
 }, 60_000);
 schedulerTimer.unref();

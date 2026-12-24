@@ -15,6 +15,23 @@ import { realtimeEmitter } from '../../realtime/socket';
 import { upsertSharedLeadSafe } from '../leads/sharedLead.utils';
 import type { WhatsAppDispatchService } from '../whatsapp/whatsappDispatch.service';
 import type { InboundMessageHookPayload } from '../webhooks/webhooks.service';
+import { HandoverService } from '../handover/handover.service';
+
+export function isExplicitHumanHandoverRequest(userMessage: string): boolean {
+  const text = userMessage.trim();
+  if (!text) return false;
+  return (
+    /\b(speak|talk|connect|transfer|hand\s*over|handover|escalate|chat|put\s+me\s+through)\s+(me\s+)?(to|with)\s+(a\s+|an\s+|the\s+|your\s+)?(human|agent|representative|manager|person|someone|support|team\s+member)\b/i.test(
+      text
+    ) ||
+    /\b(need|want|prefer|ask(?:ing)?\s+for)\s+(a\s+|an\s+|to\s+(?:speak|talk)\s+(?:to|with)\s+(?:a\s+|an\s+)?)?(human(?:\s+agent|\s+support|\s+assistance)?|real\s+person|live\s+agent|human\s+representative)\b/i.test(
+      text
+    ) ||
+    /\b(call\s+me(\s+back)?|real\s+person|live\s+agent|human\s+agent|human\s+support|human\s+assistance)\b/i.test(
+      text
+    )
+  );
+}
 
 export interface InboundTelegramMessageHookPayload {
   customerId: string;
@@ -533,6 +550,8 @@ export class AiAgentService {
         '- If a business-specific detail is missing from the Business Knowledge Base, honestly say you do not have that exact business detail yet and politely offer to connect them with a human team member if they would like (do NOT trigger handover automatically for missing info).',
         '- For general conversational or general factual questions (e.g., greetings or general knowledge like "Where is India?"), answer politely, concisely, and accurately without triggering human handover.',
         '- ONLY when the customer explicitly asks to speak with a human, agent, manager, or requests a callback/human assistance, confirm that a human team member will assist them and append [HANDOVER_NEEDED] at the very end.',
+        '- ALSO append [HANDOVER_NEEDED] (and tell the customer a human will follow up) when the situation clearly needs a person: an angry or distressed customer, a formal complaint, a legal threat, a refund or payment dispute, or a safety/medical emergency.',
+        '- If you cannot answer the customer\'s question from the Business Knowledge Base (you had to say you do not have that detail), append [UNRESOLVED] at the very end. Do not append it for greetings or questions you answered.',
         '- If the customer shows genuine interest in buying, pricing, demo, or availing a business product/service, append [LEAD_QUALIFIED: <brief 1-line requirement>] at the very end.',
       ].join('\n'),
       `\nBusiness Knowledge Base:\n${kbBlock}`,
@@ -572,16 +591,15 @@ export class AiAgentService {
     });
 
     const rawReply = completion.reply;
-    const explicitHumanRequest =
-      /\b(human|agent|representative|manager|call me|speak to someone|talk to someone|real person)\b/i.test(
-        params.userMessage
-      );
+    const explicitHumanRequest = isExplicitHumanHandoverRequest(params.userMessage);
     const handoverNeeded = /\[HANDOVER_NEEDED\]/i.test(rawReply) || explicitHumanRequest;
+    const unresolved = /\[UNRESOLVED\]/i.test(rawReply);
     const leadMatch = /\[LEAD_QUALIFIED:\s*([^\]]+)\]/i.exec(rawReply);
     const qualifiedRequirement = leadMatch?.[1]?.trim() || null;
 
     const cleanReply = rawReply
       .replace(/\[HANDOVER_NEEDED\]/gi, '')
+      .replace(/\[UNRESOLVED\]/gi, '')
       .replace(/\[LEAD_QUALIFIED:[^\]]*\]/gi, '')
       .trim();
 
@@ -613,6 +631,8 @@ export class AiAgentService {
       completionTokens: completion.completionTokens,
       estimatedCostUsd: completion.estimatedCostUsd,
       handoverNeeded,
+      explicitHumanRequest,
+      unresolved,
       qualifiedRequirement,
     };
   }
@@ -636,37 +656,107 @@ export class AiAgentService {
     return res;
   }
 
+  /** Generates an AI reply while tracking repeated failures and honouring a concurrent human takeover. */
+  private async generateWithHandoverTracking(
+    customerId: string,
+    conversationId: string | undefined,
+    userMessage: string
+  ) {
+    let generated;
+    try {
+      generated = await this.generateReplyForCustomer({ customerId, conversationId, userMessage });
+    } catch (err) {
+      await this.trackAiFailure(customerId, conversationId);
+      throw err;
+    }
+
+    if (!generated.generated) {
+      if (
+        generated.reason === 'AI_API_KEY_NOT_CONFIGURED' ||
+        generated.reason === 'AI_SPEND_CAP_REACHED'
+      ) {
+        await this.trackAiFailure(customerId, conversationId);
+      }
+      return null;
+    }
+
+    // A human may have taken over (or handover started) while the AI was generating: never send then.
+    if (conversationId) {
+      const prisma = this.getPrisma();
+      if (typeof prisma.conversation?.findFirst === 'function') {
+        const fresh = await prisma.conversation
+          .findFirst({
+            where: { id: conversationId, customerId },
+            select: { aiPaused: true },
+          })
+          .catch(() => null);
+        if (fresh?.aiPaused) return null;
+      }
+    }
+    return generated;
+  }
+
+  private async trackAiFailure(customerId: string, conversationId: string | undefined): Promise<void> {
+    if (!conversationId) return;
+    try {
+      await new HandoverService(this.getPrisma).recordAiProblem(customerId, conversationId, 'failure');
+    } catch {
+      // handover tracking must never break message processing
+    }
+  }
+
+  /** Starts a human handover (or tracks an unresolved answer) after a successful AI generation. */
+  private async applyHandoverOrTrack(
+    customerId: string,
+    conversationId: string | undefined,
+    generated: { handoverNeeded: boolean; explicitHumanRequest: boolean; unresolved: boolean }
+  ): Promise<void> {
+    if (!conversationId) return;
+    const handover = new HandoverService(this.getPrisma);
+    try {
+      if (generated.handoverNeeded) {
+        await handover.requestHandover({
+          customerId,
+          conversationId,
+          reason: generated.explicitHumanRequest ? 'customer_request' : 'ai_detected',
+        });
+      } else if (generated.unresolved) {
+        await handover.recordAiProblem(customerId, conversationId, 'unresolved');
+      } else {
+        await handover.resetAiProblems(customerId, conversationId);
+      }
+    } catch {
+      if (generated.handoverNeeded) await this.legacyPauseAi(customerId, conversationId);
+    }
+  }
+
+  /** Fallback: at minimum stop AI replies, scoped by conversationId + customerId. */
+  private async legacyPauseAi(customerId: string, conversationId: string): Promise<void> {
+    const prisma = this.getPrisma();
+    if (typeof prisma.conversation?.updateMany === 'function') {
+      await prisma.conversation
+        .updateMany({ where: { id: conversationId, customerId }, data: { aiPaused: true } })
+        .catch(() => {});
+    } else if (typeof prisma.conversation?.update === 'function') {
+      await prisma.conversation
+        .update({ where: { id: conversationId }, data: { aiPaused: true } })
+        .catch(() => {});
+    }
+  }
+
   async handleInboundWhatsAppMessage(payload: InboundMessageHookPayload): Promise<void> {
     if (payload.aiPaused || payload.optedOut) return;
 
-    const generated = await this.generateReplyForCustomer({
-      customerId: payload.customerId,
-      conversationId: payload.conversationId,
-      userMessage: payload.bodyText,
-    });
-
-    if (!generated.generated) return;
+    const generated = await this.generateWithHandoverTracking(
+      payload.customerId,
+      payload.conversationId,
+      payload.bodyText
+    );
+    if (!generated) return;
 
     const prisma = this.getPrisma();
 
-    // Pause AI automatically when human handover is triggered (scoped by conversationId + customerId)
-    if (generated.handoverNeeded && payload.conversationId) {
-      if (typeof prisma.conversation?.updateMany === 'function') {
-        await prisma.conversation
-          .updateMany({
-            where: { id: payload.conversationId, customerId: payload.customerId },
-            data: { aiPaused: true },
-          })
-          .catch(() => {});
-      } else if (typeof prisma.conversation?.update === 'function') {
-        await prisma.conversation
-          .update({
-            where: { id: payload.conversationId },
-            data: { aiPaused: true },
-          })
-          .catch(() => {});
-      }
-    }
+    await this.applyHandoverOrTrack(payload.customerId, payload.conversationId, generated);
 
     // Create/update Lead only when customer shows genuine product/service interest
     if (generated.qualifiedRequirement && typeof prisma.lead?.findFirst === 'function') {
@@ -743,6 +833,7 @@ export class AiAgentService {
           })
           .catch(() => {});
       }
+      await this.trackAiFailure(payload.customerId, payload.conversationId);
       throw err;
     }
   }
@@ -750,33 +841,16 @@ export class AiAgentService {
   async handleInboundTelegramMessage(payload: InboundTelegramMessageHookPayload): Promise<void> {
     if (payload.aiPaused || payload.optedOut) return;
 
-    const generated = await this.generateReplyForCustomer({
-      customerId: payload.customerId,
-      conversationId: payload.conversationId,
-      userMessage: payload.bodyText,
-    });
-
-    if (!generated.generated) return;
+    const generated = await this.generateWithHandoverTracking(
+      payload.customerId,
+      payload.conversationId,
+      payload.bodyText
+    );
+    if (!generated) return;
 
     const prisma = this.getPrisma();
 
-    if (generated.handoverNeeded && payload.conversationId) {
-      if (typeof prisma.conversation?.updateMany === 'function') {
-        await prisma.conversation
-          .updateMany({
-            where: { id: payload.conversationId, customerId: payload.customerId },
-            data: { aiPaused: true },
-          })
-          .catch(() => {});
-      } else if (typeof prisma.conversation?.update === 'function') {
-        await prisma.conversation
-          .update({
-            where: { id: payload.conversationId },
-            data: { aiPaused: true },
-          })
-          .catch(() => {});
-      }
-    }
+    await this.applyHandoverOrTrack(payload.customerId, payload.conversationId, generated);
 
     if (generated.qualifiedRequirement && typeof prisma.lead?.findFirst === 'function') {
       const contact =
@@ -902,6 +976,7 @@ export class AiAgentService {
           })
           .catch(() => {});
       }
+      await this.trackAiFailure(payload.customerId, payload.conversationId);
       throw err;
     }
   }

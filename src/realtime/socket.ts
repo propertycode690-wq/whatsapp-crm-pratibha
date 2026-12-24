@@ -4,6 +4,8 @@ import type { Logger } from 'pino';
 import { DASHBOARD_TIERS } from '../common/constants/roles';
 import { verifyAccessToken, type AccessTokenClaims } from '../common/utils/jwt';
 import type { AppEnv } from '../config/env';
+import { getPrismaClient } from '../config/database';
+import { SubscriptionService } from '../modules/subscriptions/subscription.service';
 
 let ioInstance: SocketIOServer | null = null;
 
@@ -31,7 +33,9 @@ export function initSocketServer(
     },
   });
 
-  io.use((socket: AuthenticatedSocket, next) => {
+  const subscriptionService = env.NODE_ENV === 'test' ? null : new SubscriptionService(getPrismaClient);
+
+  io.use(async (socket: AuthenticatedSocket, next) => {
     try {
       const authToken = socket.handshake.auth?.token;
       const headerAuth = socket.handshake.headers.authorization;
@@ -48,6 +52,9 @@ export function initSocketServer(
       }
 
       const claims = verifyAccessToken(rawToken, env);
+      if (subscriptionService && claims.customerId && claims.role !== 'SUPER_ADMIN') {
+        await subscriptionService.assertWorkspaceActive(claims.customerId);
+      }
       socket.data.user = claims;
       next();
     } catch {

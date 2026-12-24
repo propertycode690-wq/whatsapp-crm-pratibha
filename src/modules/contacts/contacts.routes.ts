@@ -35,10 +35,46 @@ export function createContactsRouter(options: CreateContactsRouterOptions = {}):
     asyncHandler(controller.bulkImport)
   );
 
+  router.get('/groups', asyncHandler(controller.listGroups));
+  router.get('/groups/:groupId', asyncHandler(controller.getGroupById));
+  router.post(
+    '/groups',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    asyncHandler(controller.createGroup)
+  );
+  router.patch(
+    '/groups/:groupId',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    asyncHandler(controller.updateGroup)
+  );
+  router.delete(
+    '/groups/:groupId',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    asyncHandler(controller.deleteGroup)
+  );
+  router.post(
+    '/groups/:groupId/members',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    asyncHandler(controller.addGroupMembers)
+  );
+  router.delete(
+    '/groups/:groupId/members/:contactId',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    asyncHandler(controller.removeGroupMember)
+  );
+
   router.get('/', asyncHandler(controller.list));
   router.get('/:id', asyncHandler(controller.getById));
-  router.post('/', asyncHandler(controller.create));
-  router.patch('/:id', asyncHandler(controller.update));
+  router.post(
+    '/',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    asyncHandler(controller.create)
+  );
+  router.patch(
+    '/:id',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    asyncHandler(controller.update)
+  );
   router.delete(
     '/:id',
     requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),

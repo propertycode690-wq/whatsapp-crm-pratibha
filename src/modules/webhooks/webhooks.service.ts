@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { BadRequestError, ForbiddenError, NotFoundError, UnauthorizedError } from '../../common/errors/AppError';
 import { MetaGraphClient } from '../../common/services/metaGraphClient';
 import { decryptSecret } from '../../common/utils/crypto';
+import { sanitizeProviderErrorReason } from '../../common/utils/errorSanitizer';
 import { deriveTelegramWebhookSecret } from '../../common/utils/telegramWebhook';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
@@ -1177,6 +1178,27 @@ export class WebhooksService {
             const nextStatus = st.status as 'sent' | 'delivered' | 'read' | 'failed';
             const allowedPrevMsgStatuses = ALLOWED_PREVIOUS_MESSAGE_STATUSES[nextStatus];
 
+            const rawWebhookErr = st.errors?.[0] as
+              | {
+                  code?: number | string;
+                  title?: string;
+                  message?: string;
+                  error_data?: { details?: string };
+                }
+              | undefined;
+            const webhookErrorReason =
+              nextStatus === 'failed' && rawWebhookErr
+                ? sanitizeProviderErrorReason(
+                    rawWebhookErr.error_data?.details ||
+                      rawWebhookErr.message ||
+                      rawWebhookErr.title,
+                    {
+                      code: rawWebhookErr.code,
+                      fallback: 'Meta delivery failed',
+                    }
+                  )
+                : null;
+
             const msgUpdate = await prisma.message.updateMany({
               where: {
                 customerId: channelAccount.customerId,
@@ -1185,9 +1207,7 @@ export class WebhooksService {
               },
               data: {
                 status: nextStatus,
-                ...(nextStatus === 'failed' && st.errors?.[0]?.title
-                  ? { errorReason: st.errors[0].title.slice(0, 255) }
-                  : {}),
+                ...(webhookErrorReason ? { errorReason: webhookErrorReason } : {}),
               },
             });
 
@@ -1217,9 +1237,7 @@ export class WebhooksService {
                     status: recipientStatus,
                     ...(nextStatus === 'delivered' ? { deliveredAt: new Date() } : {}),
                     ...(nextStatus === 'read' ? { readAt: new Date() } : {}),
-                    ...(nextStatus === 'failed' && st.errors?.[0]?.title
-                      ? { errorReason: st.errors[0].title.slice(0, 255) }
-                      : {}),
+                    ...(webhookErrorReason ? { errorReason: webhookErrorReason } : {}),
                   },
                 })
                 .catch(() => ({ count: 0 }));

@@ -5,6 +5,7 @@ import {
   createCustomerDtoSchema,
   customerIdParamsSchema,
   listCustomersQuerySchema,
+  renewSubscriptionDtoSchema,
   updateCustomerDtoSchema,
   updateCustomerResellingDtoSchema,
   updateCustomerStatusDtoSchema,
@@ -58,6 +59,18 @@ export class CustomersController {
     const dto = updateCustomerDtoSchema.parse(req.body);
     const customer = await this.customersService.update(id, dto, actor);
     sendSuccess(res, customer);
+  };
+
+  renewSubscription = async (req: Request, res: Response): Promise<void> => {
+    const actor = getActor(req);
+    const { id } = customerIdParamsSchema.parse(req.params);
+    const dto = renewSubscriptionDtoSchema.parse(req.body);
+    sendSuccess(res, await this.customersService.renewSubscription(id, dto, actor));
+  };
+
+  subscriptionHistory = async (req: Request, res: Response): Promise<void> => {
+    const { id } = customerIdParamsSchema.parse(req.params);
+    sendSuccess(res, await this.customersService.subscriptionHistory(id));
   };
 
   updateStatus = async (req: Request, res: Response): Promise<void> => {

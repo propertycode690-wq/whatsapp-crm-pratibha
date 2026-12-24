@@ -60,6 +60,99 @@ export class ReportsService {
     }));
   }
 
+  async getAgentSelfReport(
+    userId: string,
+    customerId: string | null,
+    dateStr?: string
+  ) {
+    const prisma = this.getPrisma();
+    const agent = await prisma.user.findFirst({
+      where: {
+        id: userId,
+        deletedAt: null,
+        ...(customerId ? { customerId } : {}),
+      },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        status: true,
+        role: { select: { code: true } },
+      },
+    });
+
+    if (!agent) {
+      return null;
+    }
+
+    let dateRange: { gte: Date; lt: Date } | undefined;
+    if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+      const start = new Date(`${dateStr}T00:00:00.000Z`);
+      const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+      dateRange = { gte: start, lt: end };
+    }
+
+    const tenantScope = customerId ? { customerId } : {};
+
+    const [assignedLeads, convertedLeads, followupsDue, assignedConversations, messagesSent] =
+      await Promise.all([
+        prisma.lead.count({
+          where: {
+            ...tenantScope,
+            assignedTo: userId,
+            deletedAt: null,
+            ...(dateRange ? { createdAt: dateRange } : {}),
+          },
+        }),
+        prisma.lead.count({
+          where: {
+            ...tenantScope,
+            assignedTo: userId,
+            stage: 'Converted',
+            deletedAt: null,
+            ...(dateRange ? { createdAt: dateRange } : {}),
+          },
+        }),
+        prisma.lead.count({
+          where: {
+            ...tenantScope,
+            assignedTo: userId,
+            deletedAt: null,
+            OR: [{ stage: 'Follow_up' }, { nextFollowupAt: { not: null } }],
+            ...(dateRange ? { createdAt: dateRange } : {}),
+          },
+        }),
+        prisma.conversation.count({
+          where: {
+            ...tenantScope,
+            assignedTo: userId,
+          },
+        }),
+        prisma.message.count({
+          where: {
+            ...tenantScope,
+            senderUserId: userId,
+            senderType: 'Agent',
+            isInternalNote: false,
+            ...(dateRange ? { createdAt: dateRange } : {}),
+          },
+        }),
+      ]);
+
+    return {
+      agentId: agent.id,
+      name: agent.name,
+      email: agent.email,
+      role: agent.role?.code || 'AGENT',
+      status: agent.status,
+      assignedLeads,
+      convertedLeads,
+      followupsDue,
+      assignedConversations,
+      messagesSent,
+    };
+  }
+
   async exportAgentReportsCsv(customerId: string | null): Promise<string> {
     const rows = await this.getAgentReports(customerId);
     return buildCsv(

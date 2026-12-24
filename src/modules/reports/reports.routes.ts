@@ -20,11 +20,27 @@ export function createReportsRouter(options: CreateReportsRouterOptions = {}): R
   const authenticate = createAuthenticateJwt(env);
 
   const router = Router();
-  router.use(
-    authenticate,
-    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
-    enforceTenantScope()
+  router.use(authenticate, enforceTenantScope());
+
+  router.get(
+    '/agent-self',
+    requireDashboardTiers(
+      DASHBOARD_TIERS.SUPER_ADMIN,
+      DASHBOARD_TIERS.CUSTOMER_ADMIN,
+      DASHBOARD_TIERS.AGENT
+    ),
+    asyncHandler(async (req, res) => {
+      const dateStr = typeof req.query.date === 'string' ? req.query.date : undefined;
+      const data = await service.getAgentSelfReport(
+        req.user!.userId,
+        req.tenantCustomerId ?? null,
+        dateStr
+      );
+      sendSuccess(res, data);
+    })
   );
+
+  router.use(requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN));
 
   router.get(
     '/overview',

@@ -34,6 +34,16 @@ export function createCustomersRouter(options: CreateCustomersRouterOptions = {}
   router.post('/', requireRoles(ACTIVE_ROLES.SUPER_ADMIN), asyncHandler(controller.create));
   router.get('/:id', requireRoles(ACTIVE_ROLES.SUPER_ADMIN), asyncHandler(controller.getById));
   router.patch('/:id', requireRoles(ACTIVE_ROLES.SUPER_ADMIN), asyncHandler(controller.update));
+  router.post(
+    '/:id/subscription/renew',
+    requireRoles(ACTIVE_ROLES.SUPER_ADMIN),
+    asyncHandler(controller.renewSubscription)
+  );
+  router.get(
+    '/:id/subscription/history',
+    requireRoles(ACTIVE_ROLES.SUPER_ADMIN),
+    asyncHandler(controller.subscriptionHistory)
+  );
   router.patch(
     '/:id/status',
     requireRoles(ACTIVE_ROLES.SUPER_ADMIN),

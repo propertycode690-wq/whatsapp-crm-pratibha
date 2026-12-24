@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
 import type { CookieOptions } from 'express';
 import type { ActiveRole, DashboardTier } from '../../common/constants/roles';
-import { ForbiddenError, NotFoundError, UnauthorizedError } from '../../common/errors/AppError';
+import { ForbiddenError, NotFoundError, SubscriptionExpiredError, UnauthorizedError } from '../../common/errors/AppError';
 import {
   hashToken,
   signAccessToken,
@@ -12,6 +12,7 @@ import {
 import { hashPassword, verifyPassword } from '../../common/utils/password';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
+import { isSubscriptionExpired } from '../subscriptions/subscription.utils';
 import type { ChangePasswordDto, LoginDto, UpdateProfileDto } from './auth.dto';
 
 export const REFRESH_TOKEN_COOKIE_NAME = 'refresh_token';
@@ -67,6 +68,7 @@ interface UserWithRelations {
     planTier: string;
     status: string;
     deletedAt: Date | null;
+    subscriptionExpiresAt?: Date | null;
   } | null;
 }
 
@@ -128,6 +130,9 @@ export class AuthService {
       if (!user.customer || user.customer.deletedAt || user.customer.status !== 'Active') {
         throw new ForbiddenError('Workspace is inactive or suspended');
       }
+      if (isSubscriptionExpired(user.customer.subscriptionExpiresAt)) {
+        throw new SubscriptionExpiredError();
+      }
     }
   }
 
@@ -165,7 +170,7 @@ export class AuthService {
       include: {
         role: { select: { code: true, dashboardTier: true } },
         customer: {
-          select: { id: true, companyName: true, planTier: true, status: true, deletedAt: true },
+          select: { id: true, companyName: true, planTier: true, status: true, deletedAt: true, subscriptionExpiresAt: true },
         },
       },
     });
@@ -240,7 +245,7 @@ export class AuthService {
           include: {
             role: { select: { code: true, dashboardTier: true } },
             customer: {
-              select: { id: true, companyName: true, planTier: true, status: true, deletedAt: true },
+              select: { id: true, companyName: true, planTier: true, status: true, deletedAt: true, subscriptionExpiresAt: true },
             },
           },
         },
@@ -316,7 +321,7 @@ export class AuthService {
       include: {
         role: { select: { code: true, dashboardTier: true } },
         customer: {
-          select: { id: true, companyName: true, planTier: true, status: true, deletedAt: true },
+          select: { id: true, companyName: true, planTier: true, status: true, deletedAt: true, subscriptionExpiresAt: true },
         },
       },
     });
@@ -350,7 +355,7 @@ export class AuthService {
       include: {
         role: { select: { code: true, dashboardTier: true } },
         customer: {
-          select: { id: true, companyName: true, planTier: true, status: true, deletedAt: true },
+          select: { id: true, companyName: true, planTier: true, status: true, deletedAt: true, subscriptionExpiresAt: true },
         },
       },
     });

@@ -55,3 +55,9 @@ export class ConflictError extends AppError {
     super(409, 'CONFLICT', message, details);
   }
 }
+
+export class SubscriptionExpiredError extends AppError {
+  constructor(message = 'Your workspace subscription has expired. Please contact your administrator to renew.') {
+    super(403, 'SUBSCRIPTION_EXPIRED', message);
+  }
+}

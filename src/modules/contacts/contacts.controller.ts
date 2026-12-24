@@ -2,11 +2,17 @@ import type { Request, Response } from 'express';
 import { UnauthorizedError } from '../../common/errors/AppError';
 import { sendSuccess } from '../../common/responses/apiResponse';
 import {
+  addGroupMembersDtoSchema,
   bulkImportContactsDtoSchema,
   contactIdParamsSchema,
   createContactDtoSchema,
+  createContactGroupDtoSchema,
+  groupIdParamsSchema,
+  groupMemberParamsSchema,
+  listContactGroupsQuerySchema,
   listContactsQuerySchema,
   updateContactDtoSchema,
+  updateContactGroupDtoSchema,
 } from './contacts.dto';
 import type { ContactActorContext, ContactsService } from './contacts.service';
 
@@ -75,5 +81,56 @@ export class ContactsController {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="contacts-export.csv"');
     res.status(200).send(csv);
+  };
+
+  listGroups = async (req: Request, res: Response): Promise<void> => {
+    const actor = getContactActor(req);
+    const query = listContactGroupsQuerySchema.parse(req.query);
+    const result = await this.contactsService.listGroups(query, actor);
+    sendSuccess(res, result.items, 200, result.meta);
+  };
+
+  getGroupById = async (req: Request, res: Response): Promise<void> => {
+    const actor = getContactActor(req);
+    const { groupId } = groupIdParamsSchema.parse(req.params);
+    const group = await this.contactsService.getGroupById(groupId, actor);
+    sendSuccess(res, group);
+  };
+
+  createGroup = async (req: Request, res: Response): Promise<void> => {
+    const actor = getContactActor(req);
+    const dto = createContactGroupDtoSchema.parse(req.body);
+    const created = await this.contactsService.createGroup(dto, actor);
+    sendSuccess(res, created, 201);
+  };
+
+  updateGroup = async (req: Request, res: Response): Promise<void> => {
+    const actor = getContactActor(req);
+    const { groupId } = groupIdParamsSchema.parse(req.params);
+    const dto = updateContactGroupDtoSchema.parse(req.body);
+    const updated = await this.contactsService.updateGroup(groupId, dto, actor);
+    sendSuccess(res, updated);
+  };
+
+  deleteGroup = async (req: Request, res: Response): Promise<void> => {
+    const actor = getContactActor(req);
+    const { groupId } = groupIdParamsSchema.parse(req.params);
+    await this.contactsService.deleteGroup(groupId, actor);
+    sendSuccess(res, { deleted: true });
+  };
+
+  addGroupMembers = async (req: Request, res: Response): Promise<void> => {
+    const actor = getContactActor(req);
+    const { groupId } = groupIdParamsSchema.parse(req.params);
+    const dto = addGroupMembersDtoSchema.parse(req.body);
+    const result = await this.contactsService.addGroupMembers(groupId, dto, actor);
+    sendSuccess(res, result);
+  };
+
+  removeGroupMember = async (req: Request, res: Response): Promise<void> => {
+    const actor = getContactActor(req);
+    const { groupId, contactId } = groupMemberParamsSchema.parse(req.params);
+    const result = await this.contactsService.removeGroupMember(groupId, contactId, actor);
+    sendSuccess(res, result);
   };
 }

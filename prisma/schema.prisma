@@ -33,6 +33,17 @@ enum PlanTier {
   Enterprise
 }
 
+enum HandoverStatus {
+  None
+  Pending
+  Assigned
+}
+
+enum SubscriptionStatus {
+  Active
+  Expired
+}
+
 enum CustomerStatus {
   Active
   Inactive
@@ -246,6 +257,14 @@ model Customer {
   autoPauseOnZero       Boolean        @default(true)
   resellingConfig       Json?
   brandingConfig        Json?
+  // Subscription (all optional; NULL expiry = no subscription limit for legacy workspaces)
+  subscriptionStartDate         DateTime?
+  subscriptionDurationMonths    Int?
+  contractAmount                Decimal?           @db.Decimal(12, 2)
+  subscriptionExpiresAt         DateTime?
+  subscriptionStatus            SubscriptionStatus?
+  subscriptionReminderSentAt    DateTime?
+  subscriptionExpiredNotifiedAt DateTime?
   createdAt             DateTime       @default(now())
   updatedAt             DateTime       @updatedAt
   deletedAt             DateTime?
@@ -290,8 +309,11 @@ model Customer {
   workspaceApiKeys        WorkspaceApiKey[]
   inboundEventReceipts    InboundEventReceipt[]
   integrationLicense      IntegrationLicense?
+  contactGroups           ContactGroup[]
+  contactGroupMembers     ContactGroupMember[]
 
   @@index([status, deletedAt])
+  @@index([subscriptionExpiresAt])
 }
 
 model Role {
@@ -501,6 +523,7 @@ model Contact {
   paymentInvoices PaymentInvoice[]
   memberships     ContactMembership[]
   scheduledJobs   ScheduledAutomationJob[]
+  groupMemberships ContactGroupMember[]
 
   @@index([customerId, phone])
   @@index([customerId, email])
@@ -578,6 +601,14 @@ model Conversation {
   tags               Json?
   optedOut           Boolean     @default(false)
   aiPaused           Boolean     @default(false)
+  // AI -> human handover (None = AI handles; Pending = awaiting assignment; Assigned = human owns it)
+  handoverStatus         HandoverStatus @default(None)
+  handoverReason         String?        @db.VarChar(64)
+  handoverNote           String?        @db.VarChar(500)
+  handoverRequestedAt    DateTime?
+  handoverRequestedBy    String?        @db.Uuid
+  handoverReminderSentAt DateTime?
+  aiFailureCount         Int            @default(0)
   unreadCount        Int         @default(0)
   lastInboundAt      DateTime?
   lastMessagePreview String?     @db.VarChar(255)
@@ -593,6 +624,7 @@ model Conversation {
 
   @@unique([customerId, channel, externalContactId])
   @@index([customerId, assignedTo, lastMessageAt])
+  @@index([customerId, handoverStatus])
 }
 
 model Message {
@@ -666,6 +698,37 @@ model AudienceGroup {
   contacts AudienceContact[]
 
   @@unique([customerId, name])
+}
+
+model ContactGroup {
+  id          String               @id @default(uuid()) @db.Uuid
+  customerId  String               @db.Uuid
+  name        String               @db.VarChar(128)
+  description String?              @db.VarChar(512)
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+
+  customer Customer             @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  members  ContactGroupMember[]
+
+  @@unique([customerId, name])
+  @@index([customerId])
+}
+
+model ContactGroupMember {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String   @db.Uuid
+  groupId    String   @db.Uuid
+  contactId  String   @db.Uuid
+  createdAt  DateTime @default(now())
+
+  customer Customer     @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  group    ContactGroup @relation(fields: [groupId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  contact  Contact      @relation(fields: [contactId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  @@unique([groupId, contactId])
+  @@index([customerId, groupId])
+  @@index([customerId, contactId])
 }
 
 model AudienceContact {

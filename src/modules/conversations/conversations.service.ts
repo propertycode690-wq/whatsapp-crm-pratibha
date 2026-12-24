@@ -106,6 +106,7 @@ export class ConversationsService {
       ...(actor.tenantCustomerId ? { customerId: actor.tenantCustomerId } : {}),
       ...(query.channel ? { channel: query.channel } : {}),
       ...(query.assignedTo ? { assignedTo: query.assignedTo } : {}),
+      ...(query.handoverStatus ? { handoverStatus: query.handoverStatus } : {}),
       ...(query.search
         ? {
             OR: [
@@ -436,6 +437,13 @@ export class ConversationsService {
       where: { id },
       data: {
         ...(dto.assignedTo !== undefined ? { assignedTo: dto.assignedTo } : {}),
+        // Keep handover state consistent with manual edits (resume AI / assign).
+        ...(dto.aiPaused === false
+          ? { handoverStatus: 'None' as const, handoverReason: null, handoverNote: null, handoverRequestedAt: null, aiFailureCount: 0 }
+          : {}),
+        ...(dto.assignedTo && dto.aiPaused !== false && existing.handoverStatus === 'Pending'
+          ? { handoverStatus: 'Assigned' as const }
+          : {}),
         ...(dto.tags !== undefined ? { tags: dto.tags as Prisma.InputJsonValue } : {}),
         ...(dto.optedOut !== undefined ? { optedOut: dto.optedOut } : {}),
         ...(dto.aiPaused !== undefined ? { aiPaused: dto.aiPaused } : {}),

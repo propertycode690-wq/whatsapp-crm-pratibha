@@ -7,6 +7,7 @@ import {
   estimateCampaignCostDtoSchema,
   importAudienceCsvDtoSchema,
   listCampaignsQuerySchema,
+  listFailedRecipientsQuerySchema,
   testSendCampaignDtoSchema,
   updateCampaignDtoSchema,
 } from './campaigns.dto';
@@ -38,6 +39,24 @@ export class CampaignsController {
     const { id } = campaignIdParamsSchema.parse(req.params);
     const campaign = await this.campaignsService.getById(id, actor);
     sendSuccess(res, campaign);
+  };
+
+  listFailedRecipients = async (req: Request, res: Response): Promise<void> => {
+    const actor = getCampaignActor(req);
+    const query = listFailedRecipientsQuerySchema.parse(req.query);
+    const result = await this.campaignsService.listFailedRecipients(query, actor);
+    sendSuccess(res, result.items, 200, result.meta);
+  };
+
+  listCampaignFailedRecipients = async (req: Request, res: Response): Promise<void> => {
+    const actor = getCampaignActor(req);
+    const { id } = campaignIdParamsSchema.parse(req.params);
+    const query = listFailedRecipientsQuerySchema.parse(req.query);
+    const result = await this.campaignsService.listFailedRecipients(
+      { ...query, campaignId: id },
+      actor
+    );
+    sendSuccess(res, result.items, 200, result.meta);
   };
 
   estimate = async (req: Request, res: Response): Promise<void> => {
