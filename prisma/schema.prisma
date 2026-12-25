@@ -597,7 +597,7 @@ model Conversation {
   leadId             String?     @db.Uuid
   assignedTo         String?     @db.Uuid
   channel            ChannelType
-  externalContactId  String      @db.VarChar(64)
+  externalContactId  String      @db.VarChar(160)
   tags               Json?
   optedOut           Boolean     @default(false)
   aiPaused           Boolean     @default(false)

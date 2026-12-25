@@ -19,6 +19,13 @@ import {
   type WorkflowGraph,
   type WorkflowNode,
 } from './automations.dto';
+import {
+  buildTemplateSendComponents,
+  getBodyPlaceholderKeys,
+  type SendableTemplate,
+  type TemplateSendResult,
+  type TemplateValueMapping,
+} from '../templates/templateSend';
 
 export interface AutomationActorContext {
   userId: string;
@@ -584,6 +591,7 @@ export class AutomationsService {
       name: string;
       templateId: string | null;
       conditions: unknown;
+      variableMappings?: unknown;
     };
     graph: WorkflowGraph;
     recipientName: string;
@@ -736,14 +744,43 @@ export class AutomationsService {
                 })
               : null;
 
-            const dispatchRes = await this.whatsappDispatch.sendDirectMessage({
+            const variableMappings =
+              current.config?.variableMappings ?? params.automation.variableMappings;
+            const templateVars: Record<string, string> = {
+              name: params.recipientName,
+              phone: normalizedPhone,
+              ...Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, String(v ?? '')])),
+            };
+            const bodyParameters = template
+              ? this.resolveTemplateParameters({
+                  variableMappings,
+                  templateBody: template.body,
+                  vars: templateVars,
+                })
+              : [];
+            const built: TemplateSendResult = template
+              ? this.buildTemplateComponents({
+                  template,
+                  bodyParameters,
+                  variableMappings,
+                  vars: templateVars,
+                })
+              : { ok: true, components: undefined };
+
+            const dispatchRes = !built.ok ? built : await this.whatsappDispatch.sendDirectMessage({
               customerId: params.automation.customerId,
               phone: normalizedPhone,
               contactName: params.recipientName,
               type: template ? 'template' : 'text',
-              body: messageText,
+              body: template
+                ? renderTemplateText(
+                    template.body,
+                    Object.fromEntries(bodyParameters.map((v, i) => [String(i + 1), v]))
+                  )
+                : messageText,
               templateName: template?.name,
               templateLanguage: template?.language,
+              templateComponents: built.components,
               pricingCategory: template?.category ?? 'Utility',
               note: `Workflow: ${params.automation.name}`,
             });
@@ -1114,59 +1151,71 @@ export class AutomationsService {
     return { allowed: false, reason: 'Skipped: Missing WhatsApp opt-in consent' };
   }
 
+  private toMappingRecord(variableMappings: unknown): Record<string, TemplateValueMapping> {
+    const mappingRecord: Record<string, TemplateValueMapping> = {};
+
+    if (Array.isArray(variableMappings)) {
+      for (const item of variableMappings) {
+        if (item && typeof item === 'object' && 'key' in item) {
+          const k = String((item as { key: unknown }).key ?? '').trim();
+          if (k) {
+            mappingRecord[k] = item as TemplateValueMapping;
+          }
+        }
+      }
+    } else if (
+      variableMappings &&
+      typeof variableMappings === 'object'
+    ) {
+      for (const [k, v] of Object.entries(
+        variableMappings as Record<string, unknown>
+      )) {
+        if (v && typeof v === 'object') {
+          mappingRecord[k] = v as TemplateValueMapping;
+        }
+      }
+    }
+
+    return mappingRecord;
+  }
+
+  /** Header and button values of a template, taken from the same mappings as the body. */
+  private buildTemplateComponents(params: {
+    template: SendableTemplate;
+    bodyParameters: string[];
+    variableMappings: unknown;
+    vars: Record<string, string>;
+  }): TemplateSendResult {
+    const mappingRecord = this.toMappingRecord(params.variableMappings);
+    return buildTemplateSendComponents({
+      template: params.template,
+      bodyParameters: params.bodyParameters,
+      resolveExtra: (key) => {
+        const mapping = mappingRecord[key];
+        if (!mapping) return undefined;
+        const value =
+          !mapping.source || mapping.source === 'custom'
+            ? mapping.customValue
+            : params.vars[mapping.source];
+        return value?.trim() ? value : mapping.fallback;
+      },
+    });
+  }
+
   private resolveTemplateParameters(params: {
     variableMappings: unknown;
     templateBody?: string | null;
     vars: Record<string, string>;
   }): string[] {
-    const expectedKeys = params.templateBody
-      ? Array.from(
-          new Set(
-            (params.templateBody.match(/\{\{(\d+)\}\}/g) || []).map((m) =>
-              m.replace(/\D/g, '')
-            )
-          )
-        ).sort((a, b) => Number(a) - Number(b))
-      : [];
+    const expectedKeys = getBodyPlaceholderKeys(params.templateBody);
+    // Meta rejects a template that gets more values than it has placeholders
+    if (params.templateBody && expectedKeys.length === 0) return [];
 
-    const mappingRecord: Record<
-      string,
-      { source?: string; customValue?: string; fallback?: string }
-    > = {};
+    const mappingRecord = this.toMappingRecord(params.variableMappings);
 
-    if (Array.isArray(params.variableMappings)) {
-      for (const item of params.variableMappings) {
-        if (item && typeof item === 'object' && 'key' in item) {
-          const k = String((item as { key: unknown }).key ?? '').trim();
-          if (k) {
-            mappingRecord[k] = item as {
-              source?: string;
-              customValue?: string;
-              fallback?: string;
-            };
-          }
-        }
-      }
-    } else if (
-      params.variableMappings &&
-      typeof params.variableMappings === 'object'
-    ) {
-      for (const [k, v] of Object.entries(
-        params.variableMappings as Record<string, unknown>
-      )) {
-        if (v && typeof v === 'object') {
-          mappingRecord[k] = v as {
-            source?: string;
-            customValue?: string;
-            fallback?: string;
-          };
-        }
-      }
-    }
-
-    const mappingKeys = Object.keys(mappingRecord).sort(
-      (a, b) => Number(a) - Number(b)
-    );
+    const mappingKeys = Object.keys(mappingRecord)
+      .filter((k) => /^\d+$/.test(k))
+      .sort((a, b) => Number(a) - Number(b));
 
     if (mappingKeys.length > 0) {
       const targetKeys = expectedKeys.length > 0 ? expectedKeys : mappingKeys;
@@ -1351,12 +1400,16 @@ export class AutomationsService {
 
     if (this.whatsappDispatch) {
       const category: PricingCategory = automation.template?.category ?? 'Utility';
-      const templateParams = resolvedParams.map((val) => ({
-        type: 'text',
-        text: String(val),
-      }));
+      const built: TemplateSendResult = automation.template
+        ? this.buildTemplateComponents({
+            template: automation.template,
+            bodyParameters: resolvedParams,
+            variableMappings: automation.variableMappings,
+            vars,
+          })
+        : { ok: true, components: undefined };
 
-      const res = await this.whatsappDispatch.sendDirectMessage({
+      const res = !built.ok ? built : await this.whatsappDispatch.sendDirectMessage({
         customerId: params.customerId,
         phone: params.recipientPhone,
         contactName: params.recipientName,
@@ -1364,10 +1417,7 @@ export class AutomationsService {
         body: bodyText,
         templateName: automation.template?.name,
         templateLanguage: automation.template?.language,
-        templateComponents:
-          automation.template && templateParams.length > 0
-            ? [{ type: 'body', parameters: templateParams }]
-            : undefined,
+        templateComponents: built.components,
         pricingCategory: category,
         note: `Automation (${params.eventType || automation.type}): ${automation.name}`,
       });

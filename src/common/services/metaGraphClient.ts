@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
-import { getEnv, type AppEnv } from '../../config/env';
+import { DEFAULT_META_GRAPH_API_VERSION, getEnv, type AppEnv } from '../../config/env';
+import { isWhatsAppUserId, normalizeWhatsAppRecipient } from '../utils/whatsappRecipient';
 
 export interface SendWhatsAppMessageParams {
   phoneNumberId: string;
   /** WABA that pays for and owns the message; needed when the number belongs to several accounts. */
   messagingAccountId?: string | null;
   accessToken: string;
+  /** Phone number, or the business-scoped user ID of someone who hides their number. */
   to: string;
   type: 'text' | 'image' | 'document' | 'template';
   body?: string;
@@ -54,10 +56,7 @@ export class MetaGraphError extends Error {
   }
 }
 
-export function normalizeWhatsAppRecipient(phone: string): string {
-  const digits = phone.replace(/\D/g, '');
-  return digits;
-}
+export { normalizeWhatsAppRecipient };
 
 export interface MetaLeadGenDetails {
   id: string;
@@ -181,7 +180,7 @@ export class MetaGraphClient {
     private readonly fetchImpl: typeof fetch = fetch
   ) {
     this.env = env;
-    this.apiVersion = env.META_GRAPH_API_VERSION || 'v21.0';
+    this.apiVersion = env.META_GRAPH_API_VERSION || DEFAULT_META_GRAPH_API_VERSION;
   }
 
   private buildUrl(path: string): string {
@@ -270,13 +269,14 @@ export class MetaGraphClient {
       throw new MetaGraphError('Invalid WhatsApp recipient phone number', 400);
     }
 
+    const recipient = isWhatsAppUserId(to) ? { recipient: to } : { to };
     let payload: Record<string, unknown>;
 
     if (params.type === 'template') {
       payload = {
         messaging_product: 'whatsapp',
         recipient_type: 'individual',
-        to,
+        ...recipient,
         type: 'template',
         template: {
           name: params.templateName,
@@ -294,7 +294,7 @@ export class MetaGraphClient {
       payload = {
         messaging_product: 'whatsapp',
         recipient_type: 'individual',
-        to,
+        ...recipient,
         type: 'image',
         image: {
           ...mediaObj,
@@ -309,7 +309,7 @@ export class MetaGraphClient {
       payload = {
         messaging_product: 'whatsapp',
         recipient_type: 'individual',
-        to,
+        ...recipient,
         type: 'document',
         document: {
           ...mediaObj,
@@ -320,7 +320,7 @@ export class MetaGraphClient {
       payload = {
         messaging_product: 'whatsapp',
         recipient_type: 'individual',
-        to,
+        ...recipient,
         type: 'text',
         text: {
           preview_url: false,

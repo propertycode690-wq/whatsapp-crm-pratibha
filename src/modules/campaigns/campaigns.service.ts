@@ -33,11 +33,25 @@ import type {
   TestSendCampaignDto,
   UpdateCampaignDto,
 } from './campaigns.dto';
+import {
+  buildTemplateSendComponents,
+  getBodyPlaceholderKeys,
+  type SendableTemplate,
+  type TemplateValueMapping,
+} from '../templates/templateSend';
 
 export interface CampaignActorContext {
   userId: string;
   role: ActiveRole;
   tenantCustomerId: string | null;
+}
+
+interface CampaignTemplateRecipient {
+  name: string;
+  phone: string;
+  email?: string | null;
+  city?: string | null;
+  companyName?: string | null;
 }
 
 export class CampaignsService {
@@ -688,20 +702,33 @@ export class CampaignsService {
       throw new NotFoundError('Selected WhatsApp template not found');
     }
 
-    const vars = dto.variables?.length ? dto.variables : [dto.name];
     let bodyText = dto.message || template?.body || 'Test broadcast message from WhatsApp CRM';
-    vars.forEach((val, idx) => {
-      bodyText = bodyText.replace(new RegExp(`\\{\\{${idx + 1}\\}\\}`, 'g'), val);
-    });
-
-    const templateComponents = template
-      ? [
-          {
-            type: 'body',
-            parameters: vars.map((text) => ({ type: 'text', text })),
-          },
-        ]
-      : undefined;
+    let templateComponents: unknown[] | undefined;
+    if (template) {
+      const samples = Array.isArray(template.variables) ? template.variables : [];
+      const resolved = this.resolveTemplateMessage({
+        template,
+        variableMappings: dto.variableMappings,
+        recipient: { name: dto.name, phone: normalizedPhone },
+        // A test must reach the phone even before every value is filled in
+        bodyFallback: (index) => {
+          const sample = samples[index] as string | { sample?: unknown } | null | undefined;
+          const sampleText = typeof sample === 'string' ? sample : sample?.sample;
+          return (
+            dto.variables?.[index] ||
+            (typeof sampleText === 'string' && sampleText.trim()) ||
+            (index === 0 ? dto.name : `Sample ${index + 1}`)
+          );
+        },
+      });
+      if (!resolved.ok) throw new BadRequestError(resolved.errorReason);
+      bodyText = resolved.bodyText;
+      templateComponents = resolved.components;
+    } else {
+      (dto.variables?.length ? dto.variables : [dto.name]).forEach((val, idx) => {
+        bodyText = bodyText.replaceAll(`{{${idx + 1}}}`, () => val);
+      });
+    }
 
     const dispatchRes = await this.whatsappDispatch.sendDirectMessage({
       customerId,
@@ -1148,6 +1175,9 @@ export class CampaignsService {
         ...(dto.audienceGroupName !== undefined ? { audienceGroupName: dto.audienceGroupName } : {}),
         ...(dto.scheduledFor !== undefined ? { scheduledFor: dto.scheduledFor } : {}),
         ...(dto.timezone !== undefined ? { timezone: dto.timezone } : {}),
+        ...(dto.variableMappings !== undefined
+          ? { variableMappings: dto.variableMappings as Prisma.InputJsonValue }
+          : {}),
       },
       include: {
         template: { select: { id: true, name: true, title: true, category: true } },
@@ -1223,48 +1253,56 @@ export class CampaignsService {
     return [];
   }
 
-  private resolveTemplateVariables(params: {
-    templateBody: string;
+  private resolveMappedValue(
+    mapping: TemplateValueMapping | undefined,
+    source: string,
+    recipient: CampaignTemplateRecipient
+  ): string {
+    let value = '';
+    if (source === 'name') value = recipient.name || '';
+    else if (source === 'phone') value = recipient.phone || '';
+    else if (source === 'email') value = recipient.email || '';
+    else if (source === 'city') value = recipient.city || '';
+    else if (source === 'company' || source === 'companyName') value = recipient.companyName || '';
+    else if (source === 'custom') value = mapping?.customValue || '';
+    return value.trim() ? value : mapping?.fallback || '';
+  }
+
+  /** Fills in the body, header and button values of a template for one recipient. */
+  private resolveTemplateMessage(params: {
+    template: SendableTemplate & { body: string };
     variableMappings: unknown;
-    recipient: { name: string; phone: string; email?: string | null; city?: string | null; companyName?: string | null };
-  }): { ok: true; bodyText: string; parameters: Array<{ type: string; text: string }> } | { ok: false; errorReason: string } {
-    const keys = Array.from(
-      new Set((params.templateBody.match(/\{\{(\d+)\}\}/g) || []).map((m) => m.replace(/\D/g, '')))
-    ).sort((a, b) => Number(a) - Number(b));
-
-    if (keys.length === 0) {
-      return { ok: true, bodyText: params.templateBody, parameters: [] };
-    }
-
+    recipient: CampaignTemplateRecipient;
+    bodyFallback?: (index: number) => string;
+  }):
+    | { ok: true; bodyText: string; components: unknown[] | undefined }
+    | { ok: false; errorReason: string } {
     const mappings = this.extractVariableMappingsList(params.variableMappings);
-    const parameters: Array<{ type: string; text: string }> = [];
-    let bodyText = params.templateBody;
+    const mappingFor = (key: string) => mappings.find((m) => String(m.key) === key);
+    const bodyParameters: string[] = [];
+    let bodyText = params.template.body;
 
-    for (const key of keys) {
-      const mapping = mappings.find((m) => String(m.key) === key);
+    for (const [index, key] of getBodyPlaceholderKeys(params.template.body).entries()) {
+      const mapping = mappingFor(key);
       const source = mapping?.source || (key === '1' ? 'name' : 'custom');
-      let value = '';
-      if (source === 'name') value = params.recipient.name || '';
-      else if (source === 'phone') value = params.recipient.phone || '';
-      else if (source === 'email') value = params.recipient.email || '';
-      else if (source === 'city') value = params.recipient.city || '';
-      else if (source === 'company' || source === 'companyName') value = params.recipient.companyName || '';
-      else if (source === 'custom') value = mapping?.customValue || '';
-
-      if (!value.trim() && mapping?.fallback) {
-        value = mapping.fallback;
-      }
+      let value = this.resolveMappedValue(mapping, source, params.recipient);
+      if (!value.trim()) value = params.bodyFallback?.(index) ?? '';
       if (!value.trim()) {
-        return {
-          ok: false,
-          errorReason: `Missing required template variable {{${key}}}`,
-        };
+        return { ok: false, errorReason: `Missing required template variable {{${key}}}` };
       }
-      parameters.push({ type: 'text', text: value });
-      bodyText = bodyText.replace(new RegExp(`\\{\\{${key}\\}\\}`, 'g'), value);
+      bodyParameters.push(value);
+      bodyText = bodyText.replaceAll(`{{${key}}}`, () => value);
     }
 
-    return { ok: true, bodyText, parameters };
+    const built = buildTemplateSendComponents({
+      template: params.template,
+      bodyParameters,
+      resolveExtra: (key) => {
+        const mapping = mappingFor(key);
+        return this.resolveMappedValue(mapping, mapping?.source || 'custom', params.recipient);
+      },
+    });
+    return built.ok ? { ok: true, bodyText, components: built.components } : built;
   }
 
   async processCampaignDispatch(campaignId: string): Promise<void> {
@@ -1468,8 +1506,8 @@ export class CampaignsService {
       let templateComponents: unknown[] | undefined;
 
       if (campaign.template) {
-        const resolvedVars = this.resolveTemplateVariables({
-          templateBody: campaign.template.body,
+        const resolvedVars = this.resolveTemplateMessage({
+          template: campaign.template,
           variableMappings: campaign.variableMappings,
           recipient: {
             name: recipient.name,
@@ -1489,10 +1527,7 @@ export class CampaignsService {
           continue;
         }
         bodyText = resolvedVars.bodyText;
-        templateComponents =
-          resolvedVars.parameters.length > 0
-            ? [{ type: 'body', parameters: resolvedVars.parameters }]
-            : undefined;
+        templateComponents = resolvedVars.components;
       }
 
       const dispatchRes = await this.whatsappDispatch.sendDirectMessage({

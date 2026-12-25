@@ -8,7 +8,7 @@ import { extractMetaLeadCount, MetaGraphClient, MetaGraphError } from '../../com
 import { decryptSecret, encryptSecret } from '../../common/utils/crypto';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
-import { getEnv, type AppEnv } from '../../config/env';
+import { DEFAULT_META_GRAPH_API_VERSION, getEnv, type AppEnv } from '../../config/env';
 import type { AutomationsService } from '../automations/automations.service';
 import { normalizePhoneE164 } from '../ingest/ingest.service';
 import { resolveWorkspaceBusinessPhone } from '../instagram/instagram.service';
@@ -882,7 +882,7 @@ export class IntegrationsService {
       scope: 'pages_show_list,pages_read_engagement,leads_retrieval,pages_manage_ads,pages_manage_metadata,business_management',
       response_type: 'code',
     });
-    return { url: `https://www.facebook.com/v21.0/dialog/oauth?${query.toString()}` };
+    return { url: `https://www.facebook.com/${this.env.META_GRAPH_API_VERSION || DEFAULT_META_GRAPH_API_VERSION}/dialog/oauth?${query.toString()}` };
   }
 
   async getMetaAdsMarketingOAuthUrl(actor: IntegrationActorContext) {
@@ -900,7 +900,7 @@ export class IntegrationsService {
       scope: 'ads_read,business_management',
       response_type: 'code',
     });
-    return { url: `https://www.facebook.com/v21.0/dialog/oauth?${query.toString()}` };
+    return { url: `https://www.facebook.com/${this.env.META_GRAPH_API_VERSION || DEFAULT_META_GRAPH_API_VERSION}/dialog/oauth?${query.toString()}` };
   }
 
   async handleMetaAdsOAuthCallback(code: string, state: string) {
@@ -2787,7 +2787,7 @@ export class IntegrationsService {
           message: 'Connect a Facebook Page or save Page ID and Page Leadgen Access Token first.',
         };
       }
-      const version = this.env.META_GRAPH_API_VERSION || 'v21.0';
+      const version = this.env.META_GRAPH_API_VERSION || DEFAULT_META_GRAPH_API_VERSION;
       const response = await this.fetchImpl(
         `https://graph.facebook.com/${version}/${encodeURIComponent(pageId)}?fields=id,name`,
         {

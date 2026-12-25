@@ -9,6 +9,7 @@ import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { TelegramBotClient } from '../../common/services/telegramBotClient';
 import { decryptSecret } from '../../common/utils/crypto';
+import { isWhatsAppUserId } from '../../common/utils/whatsappRecipient';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { realtimeEmitter } from '../../realtime/socket';
@@ -781,8 +782,13 @@ export class AiAgentService {
 
     await this.applyHandoverOrTrack(payload.customerId, payload.conversationId, generated);
 
-    // Create/update Lead only when customer shows genuine product/service interest
-    if (generated.qualifiedRequirement && typeof prisma.lead?.findFirst === 'function') {
+    // Create/update Lead only when customer shows genuine product/service interest. A lead needs a
+    // phone number, which is unknown for people who hide it.
+    if (
+      generated.qualifiedRequirement &&
+      !isWhatsAppUserId(payload.fromPhone) &&
+      typeof prisma.lead?.findFirst === 'function'
+    ) {
       const contact =
         typeof prisma.contact?.findFirst === 'function'
           ? await prisma.contact

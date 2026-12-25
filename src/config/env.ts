@@ -3,6 +3,9 @@ import { z } from 'zod';
 
 dotenv.config({ quiet: true } as Parameters<typeof dotenv.config>[0]);
 
+/** Meta runs this app's calls on v27.0 even when an older version is requested. */
+export const DEFAULT_META_GRAPH_API_VERSION = 'v27.0';
+
 export const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
@@ -35,7 +38,7 @@ export const envSchema = z.object({
   TELEGRAM_WEBHOOK_SECRET: z.string().trim().min(16).optional(),
   ENCRYPTION_KEY: z.string().trim().min(32).optional(),
   APP_PUBLIC_URL: z.string().trim().url().default('http://localhost:4000'),
-  META_GRAPH_API_VERSION: z.string().trim().min(2).default('v21.0'),
+  META_GRAPH_API_VERSION: z.string().trim().min(2).default(DEFAULT_META_GRAPH_API_VERSION),
   META_APP_ID: z.string().trim().min(4).optional(),
   META_APP_SECRET: z.string().trim().min(16).optional(),
   META_WEBHOOK_VERIFY_TOKEN: z.string().trim().min(8).optional(),

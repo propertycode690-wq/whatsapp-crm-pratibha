@@ -2,6 +2,7 @@ import type { PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { ACTIVE_ROLES, DASHBOARD_TIERS, type ActiveRole, type DashboardTier } from '../../common/constants/roles';
 import { BadRequestError, ForbiddenError, NotFoundError } from '../../common/errors/AppError';
+import { isWhatsAppUserId } from '../../common/utils/whatsappRecipient';
 import { getPrismaClient } from '../../config/database';
 import { realtimeEmitter } from '../../realtime/socket';
 
@@ -74,7 +75,11 @@ export class HandoverService {
         select: { name: true },
       }),
     ]);
-    return contact?.name || lead?.name || conv.externalContactId;
+    return (
+      contact?.name ||
+      lead?.name ||
+      (isWhatsAppUserId(conv.externalContactId) ? 'WhatsApp user' : conv.externalContactId)
+    );
   }
 
   private route(conversationId: string) {

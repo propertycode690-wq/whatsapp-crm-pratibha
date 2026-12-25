@@ -86,6 +86,8 @@ export const testSendCampaignDtoSchema = z
     name: z.string().trim().min(1).max(191).default('Test Recipient'),
     message: z.string().trim().max(2000).optional(),
     variables: z.array(z.string().max(500)).max(20).optional(),
+    /** Same shape a campaign saves, so the test uses the values chosen in the form. */
+    variableMappings: z.record(z.string(), z.unknown()).nullable().optional(),
   })
   .strict();
 
@@ -116,6 +118,7 @@ export const updateCampaignDtoSchema = z
     audienceGroupName: z.string().trim().max(128).nullable().optional(),
     scheduledFor: z.coerce.date().nullable().optional(),
     timezone: z.string().trim().max(64).nullable().optional(),
+    variableMappings: z.record(z.string(), z.unknown()).optional(),
   })
   .strict()
   .refine((val) => Object.keys(val).length > 0, {

@@ -5,6 +5,7 @@ import { BadRequestError, ForbiddenError, NotFoundError, UnauthorizedError } fro
 import { MetaGraphClient } from '../../common/services/metaGraphClient';
 import { decryptSecret } from '../../common/utils/crypto';
 import { sanitizeProviderErrorReason } from '../../common/utils/errorSanitizer';
+import { isWhatsAppUserId } from '../../common/utils/whatsappRecipient';
 import { deriveTelegramWebhookSecret } from '../../common/utils/telegramWebhook';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
@@ -62,7 +63,10 @@ export interface InstagramMessageHookPayload {
 
 interface MetaWhatsAppRawMessage {
   id?: string;
+  /** Missing when the user has a username and hides their phone number. */
   from?: string;
+  /** Business-scoped user ID. */
+  from_user_id?: string;
   to?: string;
   timestamp?: string | number;
   type?: string;
@@ -118,7 +122,8 @@ interface MetaWebhookPayload {
         metadata?: { phone_number_id?: string; display_phone_number?: string };
         contacts?: Array<{
           wa_id?: string;
-          profile?: { name?: string };
+          user_id?: string;
+          profile?: { name?: string; username?: string };
         }>;
         messages?: MetaWhatsAppRawMessage[];
         message_echoes?: MetaWhatsAppRawMessage[];
@@ -403,6 +408,50 @@ export class WebhooksService {
     handler: (payload: InstagramCommentHookPayload) => Promise<void>
   ): void {
     this.onInstagramComment = handler;
+  }
+
+  /**
+   * The ID a WhatsApp conversation is stored under: the phone number whenever it is known, else the
+   * business-scoped user ID. Keeps one conversation per person when Meta starts or stops sharing
+   * the number, so chat history and STOP requests are not lost.
+   */
+  private async resolveWhatsAppContactId(
+    prisma: PrismaClient,
+    params: { customerId: string; phone: string | undefined; waUserId: string | null }
+  ): Promise<string> {
+    const { customerId, phone, waUserId } = params;
+    if (!waUserId) return phone ?? '';
+
+    const findByContactId = (externalContactId: string) =>
+      prisma.conversation.findFirst({
+        where: { customerId, channel: 'WhatsApp', externalContactId },
+        select: { id: true },
+      });
+
+    const byUserId = await findByContactId(waUserId);
+    if (phone) {
+      if (byUserId && !(await findByContactId(phone))) {
+        await prisma.conversation
+          .update({ where: { id: byUserId.id }, data: { externalContactId: phone } })
+          .catch((err: unknown) => {
+            if (!isPrismaUniqueConstraintError(err)) throw err;
+          });
+      }
+      return phone;
+    }
+    if (byUserId) return waUserId;
+
+    const earlier = await prisma.message.findFirst({
+      where: {
+        customerId,
+        senderType: 'Customer',
+        metadata: { path: ['waUserId'], equals: waUserId },
+        conversation: { channel: 'WhatsApp' },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: { conversation: { select: { externalContactId: true } } },
+    });
+    return earlier?.conversation.externalContactId ?? waUserId;
   }
 
   verifyChallenge(
@@ -1084,10 +1133,18 @@ export class WebhooksService {
 
         // Standard WhatsApp inbound messages & statuses
         if (channelAccount && Array.isArray(value.messages)) {
-          const senderProfileName = value.contacts?.[0]?.profile?.name?.trim() || null;
-
           for (const msg of value.messages) {
-            if (!msg.id || !msg.from) continue;
+            const contacts = value.contacts ?? [];
+            const sender =
+              contacts.find(
+                (c) =>
+                  (msg.from && c.wa_id === msg.from) ||
+                  (msg.from_user_id && c.user_id === msg.from_user_id)
+              ) ?? contacts[0];
+            const senderProfileName = sender?.profile?.name?.trim() || null;
+            const rawUserId = (msg.from_user_id || sender?.user_id || '').trim();
+            const waUserId = isWhatsAppUserId(rawUserId) ? rawUserId : null;
+            if (!msg.id || (!msg.from && !waUserId)) continue;
 
             const existingMsg = await prisma.message.findUnique({
               where: { externalMessageId: msg.id },
@@ -1102,12 +1159,20 @@ export class WebhooksService {
             const isOptIn = OPT_IN_KEYWORDS.has(normalizedUpper);
             const now = parseMetaTimestamp(msg.timestamp) ?? new Date();
 
+            const contactId = await this.resolveWhatsAppContactId(prisma, {
+              customerId: channelAccount.customerId,
+              phone: msg.from,
+              waUserId,
+            });
+            // Null while Meta has never shared the number: such a user must not be stored as a phone
+            const fromPhone = isWhatsAppUserId(contactId) ? null : contactId;
+
             const conversation = await prisma.conversation.upsert({
               where: {
                 customerId_channel_externalContactId: {
                   customerId: channelAccount.customerId,
                   channel: 'WhatsApp',
-                  externalContactId: msg.from,
+                  externalContactId: contactId,
                 },
               },
               update: {
@@ -1121,7 +1186,7 @@ export class WebhooksService {
                 customerId: channelAccount.customerId,
                 channelAccountId: channelAccount.id,
                 channel: 'WhatsApp',
-                externalContactId: msg.from,
+                externalContactId: contactId,
                 unreadCount: 1,
                 lastInboundAt: now,
                 lastMessagePreview: bodyText.slice(0, 255),
@@ -1131,6 +1196,7 @@ export class WebhooksService {
             });
 
             if (
+              fromPhone &&
               (isOptOut || isOptIn) &&
               typeof (prisma as unknown as { contact?: unknown }).contact === 'object'
             ) {
@@ -1138,18 +1204,19 @@ export class WebhooksService {
                 .updateMany({
                   where: {
                     customerId: channelAccount.customerId,
-                    phone: { contains: msg.from.slice(-9) },
+                    phone: { contains: fromPhone.slice(-9) },
                     deletedAt: null,
                   },
                   data: { consentStatus: isOptOut ? 'Opted_Out' : 'Opted_In' },
                 })
                 .catch(() => {});
             } else if (
+              fromPhone &&
               senderProfileName &&
               typeof (prisma as unknown as { contact?: { findFirst?: unknown; create?: unknown } })
                 .contact?.findFirst === 'function'
             ) {
-              const digits = msg.from.replace(/\D/g, '');
+              const digits = fromPhone.replace(/\D/g, '');
               if (digits) {
                 const existingContact = await prisma.contact
                   .findFirst({
@@ -1179,9 +1246,9 @@ export class WebhooksService {
               }
             }
 
-            if (msg.referral && (msg.referral.ctwa_clid || msg.referral.source_id || msg.referral.source_url)) {
-              const digits = msg.from.replace(/\D/g, '');
-              const normalizedPhone = digits ? `+${digits}` : msg.from;
+            if (fromPhone && msg.referral && (msg.referral.ctwa_clid || msg.referral.source_id || msg.referral.source_url)) {
+              const digits = fromPhone.replace(/\D/g, '');
+              const normalizedPhone = digits ? `+${digits}` : fromPhone;
               const ctwaRawMeta: Record<string, unknown> = {
                 channel: 'Click-to-WhatsApp',
                 ...(msg.referral.ctwa_clid ? { ctwaClid: msg.referral.ctwa_clid } : {}),
@@ -1239,9 +1306,20 @@ export class WebhooksService {
                   body: bodyText,
                   mediaUrl: extracted.mediaUrl,
                   mediaMimeType: extracted.mediaMimeType,
-                  metadata: extracted.metadata
-                    ? (extracted.metadata as Prisma.InputJsonValue)
-                    : undefined,
+                  metadata:
+                    extracted.metadata || waUserId
+                      ? ({
+                          ...(extracted.metadata ?? {}),
+                          // Links the user ID to this conversation once the phone number is hidden
+                          ...(waUserId ? { waUserId } : {}),
+                          ...(waUserId && senderProfileName
+                            ? { contactName: senderProfileName.slice(0, 191) }
+                            : {}),
+                          ...(waUserId && sender?.profile?.username
+                            ? { contactUsername: sender.profile.username.slice(0, 64) }
+                            : {}),
+                        } as Prisma.InputJsonValue)
+                      : undefined,
                   providerTimestamp: now,
                   status: 'delivered',
                 },
@@ -1264,10 +1342,10 @@ export class WebhooksService {
               conversation
             );
 
-            if (this.onInboundReply && !isOptOut) {
+            if (this.onInboundReply && !isOptOut && fromPhone) {
               await this.onInboundReply({
                 customerId: channelAccount.customerId,
-                phone: msg.from,
+                phone: fromPhone,
               }).catch(() => {});
             }
 
@@ -1280,7 +1358,7 @@ export class WebhooksService {
               this.onInboundMessage({
                 customerId: channelAccount.customerId,
                 conversationId: conversation.id,
-                fromPhone: msg.from,
+                fromPhone: contactId,
                 bodyText,
                 messageType: msg.type,
                 aiPaused: Boolean((conversation as { aiPaused?: boolean }).aiPaused),

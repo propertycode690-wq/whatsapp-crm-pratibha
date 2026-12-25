@@ -4,6 +4,7 @@ import { BadRequestError, NotFoundError, QuotaExceededError } from '../../common
 import { buildPaginationMeta, type paginationQuerySchema } from '../../common/utils/pagination';
 import { MetaGraphClient } from '../../common/services/metaGraphClient';
 import { decryptSecret } from '../../common/utils/crypto';
+import { isWhatsAppUserId } from '../../common/utils/whatsappRecipient';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { enqueueMessageJob } from '../../queues';
@@ -174,12 +175,15 @@ export class ConversationsService {
       prisma.conversation.count({ where }),
     ]);
 
+    const hiddenNumberNames = await this.getHiddenNumberNames(rawItems);
+
     const items = rawItems.map((conv) => {
       const { messages: agentMessages, ...rest } = conv as typeof conv & {
         messages?: Array<{ createdAt: Date }>;
       };
       return {
         ...rest,
+        ...hiddenNumberNames.get(conv.id),
         lastAgentReplyAt: agentMessages?.[0]?.createdAt ?? null,
       };
     });
@@ -188,6 +192,30 @@ export class ConversationsService {
       items,
       meta: buildPaginationMeta(total, query.page, query.limit),
     };
+  }
+
+  /** Names of people who hide their phone number; they have no Contact, so read the last message. */
+  private async getHiddenNumberNames(
+    conversations: Array<{ id: string; externalContactId: string }>
+  ): Promise<Map<string, { contactName: string | null; contactUsername: string | null }>> {
+    const ids = conversations.filter((c) => isWhatsAppUserId(c.externalContactId)).map((c) => c.id);
+    if (ids.length === 0) return new Map();
+
+    const messages = await this.getPrisma().message.findMany({
+      where: { conversationId: { in: ids }, senderType: 'Customer' },
+      orderBy: { createdAt: 'desc' },
+      distinct: ['conversationId'],
+      select: { conversationId: true, metadata: true },
+    });
+    return new Map(
+      messages.map((m) => {
+        const meta = (m.metadata ?? {}) as { contactName?: string; contactUsername?: string };
+        return [
+          m.conversationId,
+          { contactName: meta.contactName ?? null, contactUsername: meta.contactUsername ?? null },
+        ];
+      })
+    );
   }
 
   private async ensureTenantContactForConversation(
@@ -221,7 +249,10 @@ export class ConversationsService {
           })
         : null;
 
-    const rawPhone = String(lead?.phone || params.externalContactId || '').trim();
+    // A hidden number must not be saved as a phone: its digits would look like someone else's number
+    const contactPhone = isWhatsAppUserId(params.externalContactId) ? '' : params.externalContactId;
+    const rawPhone = String(lead?.phone || contactPhone || '').trim();
+    if (!rawPhone && isWhatsAppUserId(params.externalContactId)) return null;
     const normalizedPhone = normalizeLeadPhoneE164(rawPhone);
 
     const existingContact = await prisma.contact.findFirst({
