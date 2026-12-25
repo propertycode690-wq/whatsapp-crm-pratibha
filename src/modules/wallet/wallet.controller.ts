@@ -6,6 +6,7 @@ import {
   razorpayVerifyDtoSchema,
   rechargeIntentDtoSchema,
   updateWalletAutomationDtoSchema,
+  walletStatementQuerySchema,
   walletWebhookDtoSchema,
 } from './wallet.dto';
 import type { WalletService } from './wallet.service';
@@ -34,6 +35,25 @@ export class WalletController {
     const query = listWalletTxQuerySchema.parse(req.query);
     const result = await this.walletService.listTransactions(customerId, query);
     sendSuccess(res, result.items, 200, result.meta);
+  };
+
+  getStatement = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenantId(req);
+    const query = walletStatementQuerySchema.parse(req.query);
+    const result = await this.walletService.getStatement(customerId, query);
+    if (query.format === 'csv') {
+      const safeCode = (result.customer.workspaceCode || customerId).replace(/[^a-zA-Z0-9_-]/g, '');
+      const fromPart = query.dateFrom || 'all';
+      const toPart = query.dateTo || 'latest';
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="wallet-statement-${safeCode}-${fromPart}-to-${toPart}.csv"`
+      );
+      res.status(200).send(result.csv);
+      return;
+    }
+    sendSuccess(res, result);
   };
 
   updateAutomationSettings = async (req: Request, res: Response): Promise<void> => {
