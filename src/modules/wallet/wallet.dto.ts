@@ -25,6 +25,26 @@ export const listWalletTxQuerySchema = paginationQuerySchema.extend({
   type: walletTxTypeEnum.optional(),
   status: walletTxStatusEnum.optional(),
   category: pricingCategoryEnum.optional(),
+  dateFrom: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'dateFrom must be YYYY-MM-DD')
+    .optional(),
+  dateTo: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'dateTo must be YYYY-MM-DD')
+    .optional(),
+});
+
+export const walletStatementQuerySchema = z.object({
+  dateFrom: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'dateFrom must be YYYY-MM-DD')
+    .optional(),
+  dateTo: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'dateTo must be YYYY-MM-DD')
+    .optional(),
+  format: z.enum(['json', 'csv']).default('json'),
 });
 
 export const updateWalletAutomationDtoSchema = z
@@ -73,6 +93,7 @@ export const walletWebhookDtoSchema = z
   .strict();
 
 export type ListWalletTxQuery = z.infer<typeof listWalletTxQuerySchema>;
+export type WalletStatementQuery = z.infer<typeof walletStatementQuerySchema>;
 export type UpdateWalletAutomationDto = z.infer<typeof updateWalletAutomationDtoSchema>;
 export type RechargeIntentDto = z.infer<typeof rechargeIntentDtoSchema>;
 export type RazorpayVerifyDto = z.infer<typeof razorpayVerifyDtoSchema>;

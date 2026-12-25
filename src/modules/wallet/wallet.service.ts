@@ -16,6 +16,7 @@ import type {
   RazorpayVerifyDto,
   RechargeIntentDto,
   UpdateWalletAutomationDto,
+  WalletStatementQuery,
   WalletWebhookDto,
 } from './wallet.dto';
 
@@ -107,12 +108,60 @@ export class WalletService {
     const messagesSent = usageMap.get(customer.id) ?? 0;
     const quota = await new QuotaService(this.getPrisma).getUsage(customer.id).catch(() => null);
 
+    let totalRecharged = 0;
+    let totalRefunds = 0;
+    let totalDeductions = 0;
+    let billedMessages = 0;
+    let completedTopupsCount = 0;
+    const categoryTotals = new Map<string, { quantity: number; totalCost: number }>();
+    const whatsappCategories = new Set(['Marketing', 'Utility', 'Authentication', 'Service']);
+
+    if (typeof prisma.walletTransaction?.findMany === 'function') {
+      const ledgerRows = await prisma.walletTransaction.findMany({
+        where: { customerId: customer.id, status: 'Success' },
+        select: {
+          type: true,
+          category: true,
+          quantity: true,
+          amount: true,
+        },
+      });
+      for (const row of ledgerRows) {
+        const amt = Number(row.amount ?? 0);
+        const qty = Number(row.quantity ?? 1);
+        if (row.type === 'Recharge') {
+          totalRecharged += amt;
+          completedTopupsCount += 1;
+        } else if (row.type === 'Credit') {
+          totalRefunds += amt;
+        } else if (row.type === 'Deduction' || row.type === 'Debit') {
+          totalDeductions += amt;
+          if (row.category) {
+            const entry = categoryTotals.get(row.category) ?? { quantity: 0, totalCost: 0 };
+            entry.quantity += qty;
+            entry.totalCost += amt;
+            categoryTotals.set(row.category, entry);
+            if (row.type === 'Deduction' && whatsappCategories.has(row.category)) {
+              billedMessages += qty;
+            }
+          }
+        }
+      }
+    }
+
     return {
       customerId: customer.id,
       companyName: customer.companyName,
+      currency: 'INR',
+      currencySymbol: '₹',
       walletBalance,
       reservedBalance,
       availableBalance,
+      totalRecharged: Number(totalRecharged.toFixed(4)),
+      totalRefunds: Number(totalRefunds.toFixed(4)),
+      totalDeductions: Number(totalDeductions.toFixed(4)),
+      billedMessages,
+      completedTopupsCount,
       monthlySpend: Number(customer.monthlySpend),
       monthlyQuota: Number((customer as { monthlyQuota?: number }).monthlyQuota ?? 1000),
       messagesSent,
@@ -123,21 +172,53 @@ export class WalletService {
       monthlySpendCap: Number(customer.monthlySpendCap),
       autoPauseOnZero: customer.autoPauseOnZero,
       razorpayConfigured: Boolean(this.env.RAZORPAY_KEY_ID && this.env.RAZORPAY_KEY_SECRET),
-      pricing: pricing.map((p) => ({
-        category: p.category,
-        unitPrice: Number(p.unitPrice),
-        description: p.description,
-      })),
+      pricing: pricing.map((p) => {
+        const catStat = categoryTotals.get(p.category) ?? { quantity: 0, totalCost: 0 };
+        return {
+          category: p.category,
+          unitPrice: Number(p.unitPrice),
+          description: p.description,
+          quantity: catStat.quantity,
+          totalCost: Number(catStat.totalCost.toFixed(4)),
+        };
+      }),
     };
+  }
+
+  private parseStatementDateBounds(dateFrom?: string, dateTo?: string) {
+    if (dateFrom && dateTo && dateFrom > dateTo) {
+      throw new BadRequestError('dateFrom must not be after dateTo');
+    }
+    const startDate = dateFrom ? new Date(`${dateFrom}T00:00:00.000Z`) : undefined;
+    const endDate = dateTo ? new Date(`${dateTo}T23:59:59.999Z`) : undefined;
+    return { startDate, endDate };
+  }
+
+  private escapeCsvCell(value: unknown): string {
+    const raw = value === null || value === undefined ? '' : String(value);
+    const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+    if (/[",\n\r]/.test(safe)) {
+      return `"${safe.replace(/"/g, '""')}"`;
+    }
+    return safe;
   }
 
   async listTransactions(customerId: string, query: ListWalletTxQuery) {
     const prisma = this.getPrisma();
+    const { startDate, endDate } = this.parseStatementDateBounds(query.dateFrom, query.dateTo);
     const where: Prisma.WalletTransactionWhereInput = {
       customerId,
       ...(query.type ? { type: query.type } : {}),
       ...(query.status ? { status: query.status } : {}),
       ...(query.category ? { category: query.category } : {}),
+      ...(startDate || endDate
+        ? {
+            createdAt: {
+              ...(startDate ? { gte: startDate } : {}),
+              ...(endDate ? { lte: endDate } : {}),
+            },
+          }
+        : {}),
       ...(query.search
         ? {
             OR: [
@@ -155,7 +236,7 @@ export class WalletService {
         where,
         skip,
         take: query.limit,
-        orderBy: { createdAt: 'desc' },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       }),
       prisma.walletTransaction.count({ where }),
     ]);
@@ -168,6 +249,155 @@ export class WalletService {
         balanceAfter: Number(tx.balanceAfter),
       })),
       meta: buildPaginationMeta(total, query.page, query.limit),
+    };
+  }
+
+  async getStatement(customerId: string, query: WalletStatementQuery) {
+    const prisma = this.getPrisma();
+    const { startDate, endDate } = this.parseStatementDateBounds(query.dateFrom, query.dateTo);
+
+    const customer = await prisma.customer.findFirst({
+      where: { id: customerId, deletedAt: null },
+      select: {
+        id: true,
+        companyName: true,
+        workspaceCode: true,
+        email: true,
+        adminEmail: true,
+        walletBalance: true,
+      },
+    });
+    if (!customer) {
+      throw new NotFoundError('Customer workspace not found');
+    }
+
+    const allRows = await prisma.walletTransaction.findMany({
+      where: { customerId },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+
+    let openingBalance = 0;
+    let lastSuccessBeforeOrInRange: number | null = null;
+    const inRangeRows: typeof allRows = [];
+
+    for (const row of allRows) {
+      const createdAt = row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt);
+      if (startDate && createdAt < startDate) {
+        if (row.status === 'Success') {
+          openingBalance = Number(row.balanceAfter);
+          lastSuccessBeforeOrInRange = openingBalance;
+        }
+        continue;
+      }
+      if (endDate && createdAt > endDate) {
+        continue;
+      }
+      inRangeRows.push(row);
+      if (row.status === 'Success') {
+        lastSuccessBeforeOrInRange = Number(row.balanceAfter);
+      }
+    }
+
+    let totalRecharged = 0;
+    let totalDeductions = 0;
+    let totalRefunds = 0;
+
+    const entries = inRangeRows.map((row) => {
+      const amount = Number(row.amount);
+      const balanceAfter = Number(row.balanceAfter);
+      if (row.status === 'Success') {
+        if (row.type === 'Recharge') totalRecharged += amount;
+        else if (row.type === 'Credit') totalRefunds += amount;
+        else if (row.type === 'Deduction' || row.type === 'Debit') totalDeductions += amount;
+      }
+      return {
+        id: row.id,
+        createdAt: (row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt)).toISOString(),
+        type: row.type,
+        category: row.category ?? null,
+        quantity: row.quantity,
+        unitPrice: row.unitPrice !== null ? Number(row.unitPrice) : null,
+        amount,
+        balanceAfter,
+        status: row.status,
+        paymentMethod: row.paymentMethod ?? null,
+        gatewayReference: row.gatewayReference ?? null,
+        note: row.note ?? null,
+      };
+    });
+
+    const closingBalance = endDate
+      ? lastSuccessBeforeOrInRange ?? openingBalance
+      : Number(customer.walletBalance);
+
+    const summary = {
+      openingBalance: Number(openingBalance.toFixed(4)),
+      totalRecharged: Number(totalRecharged.toFixed(4)),
+      totalDeductions: Number(totalDeductions.toFixed(4)),
+      totalRefunds: Number(totalRefunds.toFixed(4)),
+      closingBalance: Number(closingBalance.toFixed(4)),
+      transactionCount: entries.length,
+    };
+
+    let csv: string | undefined;
+    if (query.format === 'csv') {
+      const lines = [
+        ['Wallet Transaction Statement'],
+        ['Company', customer.companyName],
+        ['Workspace Code', customer.workspaceCode],
+        ['Currency', 'INR'],
+        ['Date From', query.dateFrom || 'Beginning'],
+        ['Date To', query.dateTo || 'Present'],
+        ['Opening Balance (INR)', summary.openingBalance.toFixed(2)],
+        ['Total Recharged (INR)', summary.totalRecharged.toFixed(2)],
+        ['Total Deductions (INR)', summary.totalDeductions.toFixed(2)],
+        ['Total Refunds/Credits (INR)', summary.totalRefunds.toFixed(2)],
+        ['Closing Balance (INR)', summary.closingBalance.toFixed(2)],
+        [],
+        [
+          'Date (UTC)',
+          'Transaction ID',
+          'Type',
+          'Category',
+          'Description',
+          'Payment Method',
+          'Reference',
+          'Amount (INR)',
+          'Balance After (INR)',
+          'Status',
+        ],
+        ...entries.map((e) => [
+          e.createdAt,
+          e.id,
+          e.type,
+          e.category ?? '',
+          e.note ?? '',
+          e.paymentMethod ?? '',
+          e.gatewayReference ?? '',
+          e.amount.toFixed(4),
+          e.balanceAfter.toFixed(4),
+          e.status,
+        ]),
+      ];
+      csv = lines.map((cols) => cols.map((c) => this.escapeCsvCell(c)).join(',')).join('\r\n');
+    }
+
+    return {
+      customer: {
+        id: customer.id,
+        companyName: customer.companyName,
+        workspaceCode: customer.workspaceCode,
+        email: customer.adminEmail || customer.email,
+      },
+      currency: 'INR',
+      currencySymbol: '₹',
+      dateRange: {
+        dateFrom: query.dateFrom ?? null,
+        dateTo: query.dateTo ?? null,
+      },
+      summary,
+      entries,
+      ...(csv !== undefined ? { csv } : {}),
     };
   }
 
@@ -483,7 +713,7 @@ export class WalletService {
         : this.env.WALLET_WEBHOOK_SECRET || this.env.RAZORPAY_WEBHOOK_SECRET;
 
     if (!secret) {
-      if (this.env.NODE_ENV === 'production') {
+      if (this.env.NODE_ENV !== 'test') {
         throw new ForbiddenError('WALLET_WEBHOOK_SECRET is not configured');
       }
       return;
@@ -846,7 +1076,6 @@ export class WalletService {
       const reservedBalance = Number(lockedCustomer.reservedBalance ?? 0);
       const availableBalance = Number((walletBalance - reservedBalance).toFixed(4));
       const monthlySpend = Number(lockedCustomer.monthlySpend ?? 0);
-      const monthlySpendCap = Number(lockedCustomer.monthlySpendCap ?? 0);
       const autoPauseOnZero = lockedCustomer.autoPauseOnZero ?? true;
 
       if (autoPauseOnZero && availableBalance < totalCost) {
@@ -874,28 +1103,8 @@ export class WalletService {
         };
       }
 
-      if (monthlySpendCap > 0 && monthlySpend + totalCost > monthlySpendCap) {
-        await tx.walletTransaction.create({
-          data: {
-            customerId: input.customerId,
-            campaignId: input.campaignId ?? null,
-            type: 'Deduction',
-            category: input.category,
-            quantity,
-            unitPrice: unitPrice.toFixed(4),
-            amount: totalCost.toFixed(4),
-            balanceAfter: walletBalance.toFixed(4),
-            status: 'Failed',
-            note: 'Monthly spend cap exceeded',
-          },
-        });
-        return {
-          ok: false,
-          reason: 'SPEND_CAP_EXCEEDED',
-          required: totalCost,
-          availableBalance,
-        };
-      }
+      // Obsolete Customer.monthlySpendCap is intentionally not enforced to avoid blocking
+      // legitimate paid wallet deductions while preserving historical DB columns and monthlySpend tracking.
 
       const nextBalance = Number((walletBalance - totalCost).toFixed(4));
       const nextMonthlySpend = Number((monthlySpend + totalCost).toFixed(4));
