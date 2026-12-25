@@ -47,6 +47,13 @@ export interface MetaWebhookEventJobData {
   eventId: string;
 }
 
+export interface MetaAdsSyncJobData {
+  customerId?: string;
+  startDate?: string;
+  endDate?: string;
+  datePreset?: string;
+}
+
 export interface QueueJobMeta {
   attemptsMade: number;
   maxAttempts: number;
@@ -59,6 +66,7 @@ export interface QueueHandlers {
   onAutomationJob?: (data: AutomationRunJobData) => Promise<void>;
   onMetaLeadGenJob?: (data: MetaLeadGenJobData) => Promise<void>;
   onMetaWebhookEventJob?: (data: MetaWebhookEventJobData) => Promise<void>;
+  onMetaAdsSyncJob?: (data: MetaAdsSyncJobData) => Promise<void>;
   onSheetsSyncJob?: () => Promise<void>;
   onGoogleSearchJob?: (data: GooglePlacesSearchJobData) => Promise<void>;
 }
@@ -68,6 +76,7 @@ let campaignQueue: Queue<CampaignDispatchJobData> | null = null;
 let automationQueue: Queue<AutomationRunJobData> | null = null;
 let leadIngestQueue: Queue<MetaLeadGenJobData> | null = null;
 let metaWebhookQueue: Queue<MetaWebhookEventJobData> | null = null;
+let metaAdsSyncQueue: Queue<MetaAdsSyncJobData> | null = null;
 let sheetsSyncQueue: Queue<Record<string, unknown>> | null = null;
 let googleSearchQueue: Queue<GooglePlacesSearchJobData> | null = null;
 const activeWorkers: Worker[] = [];
@@ -200,6 +209,16 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
     },
   });
 
+  metaAdsSyncQueue = new Queue<MetaAdsSyncJobData>('meta-ads-sync', {
+    connection: queueConn,
+    defaultJobOptions: {
+      attempts: 3,
+      backoff: { type: 'exponential', delay: 5000 },
+      removeOnComplete: { count: 100 },
+      removeOnFail: { count: 200 },
+    },
+  });
+
   googleSearchQueue = new Queue<GooglePlacesSearchJobData>('google-places-search', {
     connection: queueConn,
     defaultJobOptions: {
@@ -291,6 +310,18 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
     { connection: workerConn }
   );
 
+  const metaAdsSyncWorker = new Worker<MetaAdsSyncJobData>(
+    'meta-ads-sync',
+    async (job: Job<MetaAdsSyncJobData>) => {
+      if (registeredHandlers.onMetaAdsSyncJob) {
+        await registeredHandlers.onMetaAdsSyncJob(job.data ?? {});
+      } else {
+        logger.debug({ jobId: job.id, data: job.data }, 'Processed meta-ads-sync job (no handler registered)');
+      }
+    },
+    { connection: workerConn }
+  );
+
   const googleSearchWorker = new Worker<GooglePlacesSearchJobData>(
     'google-places-search',
     async (job: Job<GooglePlacesSearchJobData>) => {
@@ -309,6 +340,7 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
   attachWorkerLifecycleLogging(leadIngestWorker, 'lead-ingest', logger);
   attachWorkerLifecycleLogging(metaWebhookWorker, 'meta-webhook-events', logger);
   attachWorkerLifecycleLogging(sheetsSyncWorker, 'sheets-sync', logger);
+  attachWorkerLifecycleLogging(metaAdsSyncWorker, 'meta-ads-sync', logger);
   attachWorkerLifecycleLogging(googleSearchWorker, 'google-places-search', logger);
   activeWorkers.push(
     msgWorker,
@@ -317,6 +349,7 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
     leadIngestWorker,
     metaWebhookWorker,
     sheetsSyncWorker,
+    metaAdsSyncWorker,
     googleSearchWorker
   );
 
@@ -327,6 +360,7 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
     leadIngestWorker.waitUntilReady(),
     metaWebhookWorker.waitUntilReady(),
     sheetsSyncWorker.waitUntilReady(),
+    metaAdsSyncWorker.waitUntilReady(),
     googleSearchWorker.waitUntilReady(),
   ]);
 
@@ -334,6 +368,12 @@ export async function initQueuesAndWorkers(env: AppEnv, logger: Logger): Promise
     'scheduled-sheets-sync',
     { every: 5 * 60 * 1000 },
     { name: 'scheduled-sheets-sync', data: {} }
+  );
+
+  await metaAdsSyncQueue.upsertJobScheduler(
+    'scheduled-meta-ads-sync',
+    { every: 15 * 60 * 1000 },
+    { name: 'scheduled-meta-ads-sync', data: {} }
   );
 
   logger.info('Redis verified and BullMQ queues/workers ready');
@@ -487,6 +527,28 @@ export async function enqueueMetaWebhookEventJob(
   return { queued: false, inlineFallback: true };
 }
 
+export async function enqueueMetaAdsSyncJob(
+  data: MetaAdsSyncJobData
+): Promise<{ queued: boolean }> {
+  if (metaAdsSyncQueue) {
+    const suffix = data.customerId ? `_${data.customerId}` : '';
+    await metaAdsSyncQueue.add('sync-meta-ads', data, {
+      jobId: `meta_ads_sync${suffix}_${Date.now()}`,
+    });
+    return { queued: true };
+  }
+  assertQueueAvailableInProduction('meta-ads-sync');
+  if (registeredHandlers.onMetaAdsSyncJob) {
+    const handler = registeredHandlers.onMetaAdsSyncJob;
+    setImmediate(() => {
+      handler(data).catch((err) => {
+        queueLogger?.error({ err, data }, 'In-process Meta Ads sync job failed');
+      });
+    });
+  }
+  return { queued: false };
+}
+
 export async function shutdownQueues(): Promise<void> {
   await Promise.allSettled(activeWorkers.map((w) => w.close()));
   await Promise.allSettled([
@@ -495,6 +557,7 @@ export async function shutdownQueues(): Promise<void> {
     automationQueue?.close(),
     leadIngestQueue?.close(),
     metaWebhookQueue?.close(),
+    metaAdsSyncQueue?.close(),
     sheetsSyncQueue?.close(),
     googleSearchQueue?.close(),
   ]);
@@ -504,6 +567,7 @@ export async function shutdownQueues(): Promise<void> {
   automationQueue = null;
   leadIngestQueue = null;
   metaWebhookQueue = null;
+  metaAdsSyncQueue = null;
   sheetsSyncQueue = null;
   googleSearchQueue = null;
   queueLogger = null;

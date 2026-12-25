@@ -10,6 +10,7 @@ import { createAuthenticateJwt } from '../../middleware/authenticateJwt';
 import { enforceTenantScope } from '../../middleware/enforceTenantScope';
 import { requireDashboardTiers } from '../../middleware/requireRoles';
 import { createWorkspaceApiKeyDtoSchema, IngestService } from '../ingest/ingest.service';
+import { enqueueMetaAdsSyncJob } from '../../queues';
 import {
   assignIntegrationLicenseDtoSchema,
   connectMetaAdsDtoSchema,
@@ -17,9 +18,11 @@ import {
   createInstagramRuleDtoSchema,
   IntegrationsService,
   listExternalMembershipsQuerySchema,
+  metaAdsAnalyticsQuerySchema,
   metaConnectPageDtoSchema,
   metaOAuthPagesDtoSchema,
   sendMetaConversionEventDtoSchema,
+  syncMetaAdsDtoSchema,
   updateAdCampaignDtoSchema,
   updateExternalIntegrationDtoSchema,
   updateInstagramRuleDtoSchema,
@@ -130,6 +133,9 @@ export function createLeadSourcesRouter(options: CreateIntegrationsRouterOptions
   router.post('/google-sheets/sync', asyncHandler(async (req, res) => {
     sendSuccess(res, await service.syncGoogleSheets(getActor(req)));
   }));
+  router.get('/meta_ads/oauth/url', asyncHandler(async (req, res) => {
+    sendSuccess(res, await service.getFacebookPageOAuthUrl(getActor(req)));
+  }));
   router.post('/meta_ads/oauth-pages', asyncHandler(async (req, res) => {
     const dto = metaOAuthPagesDtoSchema.parse(req.body);
     sendSuccess(res, await service.discoverMetaPages(dto, getActor(req)));
@@ -170,6 +176,10 @@ export function createMetaAdsRouter(options: CreateIntegrationsRouterOptions = {
   router.get('/', asyncHandler(async (req, res) => {
     sendSuccess(res, await service.getMetaAds(getActor(req)));
   }));
+  router.get('/analytics', asyncHandler(async (req, res) => {
+    const query = metaAdsAnalyticsQuerySchema.parse(req.query);
+    sendSuccess(res, await service.getMetaAdsAnalytics(getActor(req), query));
+  }));
   router.put('/', asyncHandler(async (req, res) => {
     const dto = upsertMetaAdsDtoSchema.parse(req.body);
     sendSuccess(res, await service.upsertMetaAds(dto, getActor(req)));
@@ -185,7 +195,23 @@ export function createMetaAdsRouter(options: CreateIntegrationsRouterOptions = {
     sendSuccess(res, await service.getGoogleAdsOAuthUrl(getActor(req)));
   }));
   router.post('/sync', asyncHandler(async (req, res) => {
-    sendSuccess(res, await service.syncAdsCampaigns(getActor(req)));
+    const hasBody = req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0;
+    const dto = hasBody ? syncMetaAdsDtoSchema.parse(req.body) : {};
+    if (dto.background) {
+      const actor = getActor(req);
+      if (!actor.tenantCustomerId) {
+        throw new UnauthorizedError('Tenant customer context required');
+      }
+      const result = await enqueueMetaAdsSyncJob({
+        customerId: actor.tenantCustomerId,
+        startDate: dto.startDate,
+        endDate: dto.endDate,
+        datePreset: dto.datePreset,
+      });
+      sendSuccess(res, { ...result, accepted: true }, 202);
+      return;
+    }
+    sendSuccess(res, await service.syncAdsCampaigns(getActor(req), dto));
   }));
   router.patch('/campaigns/:campaignId', asyncHandler(async (req, res) => {
     const campaignId = z.string().trim().min(1).max(128).parse(req.params.campaignId);

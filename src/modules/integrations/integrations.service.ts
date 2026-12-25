@@ -4,13 +4,15 @@ import { z } from 'zod';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError, UnauthorizedError } from '../../common/errors/AppError';
 import { GoogleAdsClient, GoogleAdsError } from '../../common/services/googleAdsClient';
-import { MetaGraphClient } from '../../common/services/metaGraphClient';
+import { extractMetaLeadCount, MetaGraphClient, MetaGraphError } from '../../common/services/metaGraphClient';
 import { decryptSecret, encryptSecret } from '../../common/utils/crypto';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import type { AutomationsService } from '../automations/automations.service';
 import { normalizePhoneE164 } from '../ingest/ingest.service';
+import { resolveWorkspaceBusinessPhone } from '../instagram/instagram.service';
+import { renderReplyWithWhatsAppLink } from '../instagram/whatsappLink';
 import { upsertSharedLeadSafe } from '../leads/sharedLead.utils';
 import { realtimeEmitter } from '../../realtime/socket';
 
@@ -52,6 +54,7 @@ export const sendMetaConversionEventDtoSchema = z
   .object({
     eventName: z.enum(['Lead', 'Purchase', 'Schedule', 'CompleteRegistration', 'Contact']).default('Lead'),
     eventId: z.string().trim().min(4).max(128),
+    leadId: z.string().uuid().optional(),
     pixelId: z.string().trim().min(4).max(64).optional(),
     phone: z.string().trim().max(32).optional(),
     email: z.string().trim().email().optional(),
@@ -60,8 +63,8 @@ export const sendMetaConversionEventDtoSchema = z
     currency: z.string().trim().length(3).optional(),
   })
   .strict()
-  .refine((val) => Boolean(val.phone || val.email || val.ctwaClid), {
-    message: 'At least one user identifier (phone, email, or ctwaClid) is required for Meta CAPI',
+  .refine((val) => Boolean(val.leadId || val.phone || val.email || val.ctwaClid), {
+    message: 'leadId or at least one user identifier (phone, email, or ctwaClid) is required for Meta CAPI',
   });
 
 export const updateAdCampaignDtoSchema = z
@@ -74,6 +77,36 @@ export const updateAdCampaignDtoSchema = z
   .refine((val) => val.status !== undefined || val.dailyBudget !== undefined, {
     message: 'status or dailyBudget is required',
   });
+
+export const syncMetaAdsDtoSchema = z
+  .object({
+    startDate: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, 'startDate must be YYYY-MM-DD')
+      .optional(),
+    endDate: z
+      .string()
+      .regex(/^\d{4}-\d{2}-\d{2}$/, 'endDate must be YYYY-MM-DD')
+      .optional(),
+    datePreset: z
+      .enum(['today', 'yesterday', 'last_7d', 'last_14d', 'last_30d', 'this_month', 'last_month', 'maximum'])
+      .optional(),
+    background: z.boolean().optional(),
+  })
+  .strict();
+
+export const metaAdsAnalyticsQuerySchema = z.object({
+  startDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'startDate must be YYYY-MM-DD')
+    .optional(),
+  endDate: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'endDate must be YYYY-MM-DD')
+    .optional(),
+  campaignId: z.string().trim().min(1).max(128).optional(),
+  refresh: z.enum(['true', 'false']).optional(),
+});
 
 export const metaOAuthPagesDtoSchema = z
   .object({
@@ -111,6 +144,8 @@ export const createInstagramRuleDtoSchema = z
     keyword: z.string().trim().min(1).max(128),
     publicReply: z.string().trim().max(1000).nullable().optional(),
     privateReply: z.string().trim().min(1).max(1000),
+    /** Which Instagram event fires the rule: a post comment, a direct message, or both. */
+    trigger: z.enum(['comment', 'dm', 'both']).default('comment'),
     enabled: z.boolean().default(true),
   })
   .strict();
@@ -498,21 +533,40 @@ export class IntegrationsService {
     return snapshot.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'));
   }
 
-  private async computeAdsAttribution(customerId: string, campaigns: Array<Record<string, unknown>>) {
+  private async computeAdsAttribution(
+    customerId: string,
+    campaigns: Array<Record<string, unknown>>,
+    filters?: { startDate?: Date; endDate?: Date; campaignId?: string }
+  ) {
     const prisma = this.getPrisma();
     const campaignIds = campaigns
       .map((c) => (typeof c.id === 'string' ? c.id : null))
       .filter((id): id is string => Boolean(id));
 
     const adSources = ['Meta Ads', 'Google Ads', 'meta_ads', 'google_ads', 'Meta', 'Google'];
+    const createdAtFilter =
+      filters?.startDate || filters?.endDate
+        ? {
+            createdAt: {
+              ...(filters.startDate ? { gte: filters.startDate } : {}),
+              ...(filters.endDate ? { lte: filters.endDate } : {}),
+            },
+          }
+        : {};
+
     const leads = await prisma.lead.findMany({
       where: {
         customerId,
         deletedAt: null,
-        OR: [
-          { source: { in: adSources } },
-          ...(campaignIds.length > 0 ? [{ externalCampaignId: { in: campaignIds } }] : []),
-        ],
+        ...createdAtFilter,
+        ...(filters?.campaignId
+          ? { externalCampaignId: filters.campaignId }
+          : {
+              OR: [
+                { source: { in: adSources } },
+                ...(campaignIds.length > 0 ? [{ externalCampaignId: { in: campaignIds } }] : []),
+              ],
+            }),
       },
       select: {
         id: true,
@@ -697,11 +751,54 @@ export class IntegrationsService {
       throw new BadRequestError('No Meta Ad Accounts found for this token');
     }
 
+    if (
+      typeof (prisma as unknown as { metaAdsWorkspace?: { findFirst?: unknown } }).metaAdsWorkspace
+        ?.findFirst === 'function'
+    ) {
+      const conflictingWorkspace = await prisma.metaAdsWorkspace.findFirst({
+        where: {
+          adAccountId: selectedAccount.id,
+          connected: true,
+          customerId: { not: customerId },
+        },
+        select: { customerId: true },
+      });
+      if (conflictingWorkspace) {
+        throw new ConflictError('This Meta Ad Account is already connected to another workspace');
+      }
+    }
+
+    const existingSource = await prisma.leadSource.findUnique({
+      where: { customerId_sourceKey: { customerId, sourceKey: 'meta_ads' } },
+      select: { credentialsEncrypted: true, metadata: true, externalAccountId: true },
+    });
+    const prevCreds = this.decryptSourceCredentials(existingSource?.credentialsEncrypted);
+    const prevMeta =
+      existingSource?.metadata && typeof existingSource.metadata === 'object'
+        ? (existingSource.metadata as Record<string, unknown>)
+        : {};
+
     const tokenExpiresAt = expiresInSeconds
       ? new Date(Date.now() + expiresInSeconds * 1000)
       : new Date(Date.now() + 60 * 24 * 60 * 60 * 1000);
 
-    const encrypted = encryptSecret(JSON.stringify({ accessToken }), this.env);
+    const encrypted = encryptSecret(
+      JSON.stringify({
+        ...prevCreds,
+        accessToken: prevCreds.pageAccessToken || accessToken,
+        marketingAccessToken: accessToken,
+      }),
+      this.env
+    );
+
+    const mergedMeta = {
+      ...prevMeta,
+      adAccountId: selectedAccount.id,
+      accountName: selectedAccount.name,
+      currency: selectedAccount.currency,
+      accountStatus: selectedAccount.account_status,
+      ...(dto.pixelId ? { pixelId: dto.pixelId } : {}),
+    };
 
     await prisma.leadSource.upsert({
       where: { customerId_sourceKey: { customerId, sourceKey: 'meta_ads' } },
@@ -709,16 +806,11 @@ export class IntegrationsService {
         name: 'Meta Ads',
         connected: true,
         enabled: true,
-        externalAccountId: selectedAccount.id,
+        externalAccountId: existingSource?.externalAccountId || selectedAccount.id,
         tokenExpiresAt,
         lastTestStatus: 'Connected',
         credentialsEncrypted: { encrypted } as Prisma.InputJsonValue,
-        metadata: {
-          accountName: selectedAccount.name,
-          currency: selectedAccount.currency,
-          accountStatus: selectedAccount.account_status,
-          ...(dto.pixelId ? { pixelId: dto.pixelId } : {}),
-        } as Prisma.InputJsonValue,
+        metadata: mergedMeta as Prisma.InputJsonValue,
       },
       create: {
         customerId,
@@ -730,12 +822,7 @@ export class IntegrationsService {
         tokenExpiresAt,
         lastTestStatus: 'Connected',
         credentialsEncrypted: { encrypted } as Prisma.InputJsonValue,
-        metadata: {
-          accountName: selectedAccount.name,
-          currency: selectedAccount.currency,
-          accountStatus: selectedAccount.account_status,
-          ...(dto.pixelId ? { pixelId: dto.pixelId } : {}),
-        } as Prisma.InputJsonValue,
+        metadata: mergedMeta as Prisma.InputJsonValue,
       },
     });
 
@@ -775,6 +862,24 @@ export class IntegrationsService {
     return { url: this.googleAdsClient.buildOAuthUrl({ clientId, redirectUri, state }) };
   }
 
+  async getFacebookPageOAuthUrl(actor: IntegrationActorContext) {
+    const customerId = this.requireCustomerId(actor);
+    const appId = this.env.META_APP_ID;
+    const redirectUri = this.env.META_OAUTH_REDIRECT_URI;
+    if (!appId || !redirectUri) {
+      throw new BadRequestError('META_APP_ID and META_OAUTH_REDIRECT_URI are not configured');
+    }
+    const state = this.signGoogleOAuthState({ customerId, userId: actor.userId });
+    const query = new URLSearchParams({
+      client_id: appId,
+      redirect_uri: redirectUri,
+      state,
+      scope: 'pages_show_list,pages_read_engagement,leads_retrieval,pages_manage_metadata,business_management',
+      response_type: 'code',
+    });
+    return { url: `https://www.facebook.com/v21.0/dialog/oauth?${query.toString()}` };
+  }
+
   async getMetaAdsMarketingOAuthUrl(actor: IntegrationActorContext) {
     const customerId = this.requireCustomerId(actor);
     const appId = this.env.META_APP_ID;
@@ -787,7 +892,7 @@ export class IntegrationsService {
       client_id: appId,
       redirect_uri: redirectUri,
       state,
-      scope: 'ads_read,ads_management,business_management',
+      scope: 'ads_read,business_management',
       response_type: 'code',
     });
     return { url: `https://www.facebook.com/v21.0/dialog/oauth?${query.toString()}` };
@@ -932,9 +1037,55 @@ export class IntegrationsService {
     return refreshed.access_token;
   }
 
-  async syncAdsCampaigns(actor: IntegrationActorContext) {
+  private resolveMetaAdAccountAndToken(
+    ws: { adAccountId?: string | null } | null,
+    metaSource: {
+      externalAccountId?: string | null;
+      metadata?: unknown;
+      credentialsEncrypted?: unknown;
+    } | null
+  ): { adAccountId: string | null; accessToken: string } {
+    const metaMetadata =
+      metaSource?.metadata && typeof metaSource.metadata === 'object'
+        ? (metaSource.metadata as Record<string, unknown>)
+        : {};
+    const adAccountId =
+      ws?.adAccountId ||
+      (typeof metaMetadata.adAccountId === 'string' && metaMetadata.adAccountId.trim().length > 0
+        ? metaMetadata.adAccountId.trim()
+        : null) ||
+      metaSource?.externalAccountId ||
+      null;
+    const creds = this.decryptSourceCredentials(metaSource?.credentialsEncrypted);
+    const accessToken = String(creds.marketingAccessToken || creds.accessToken || '').trim();
+    return { adAccountId, accessToken };
+  }
+
+  private classifyMetaSyncErrorStatus(err: unknown): string {
+    if (err instanceof UnauthorizedError) {
+      return 'Token Expired';
+    }
+    if (err instanceof MetaGraphError) {
+      if (err.statusCode === 401 || err.metaCode === 190) {
+        return 'Token Expired';
+      }
+      if (err.statusCode === 403 || [10, 200, 294].includes(err.metaCode ?? -1)) {
+        return 'Permission Denied';
+      }
+    }
+    return 'Sync Error';
+  }
+
+  async syncAdsCampaigns(
+    actor: IntegrationActorContext,
+    options?: z.infer<typeof syncMetaAdsDtoSchema>
+  ) {
     const prisma = this.getPrisma();
     const customerId = this.requireCustomerId(actor);
+
+    if (options?.startDate && options?.endDate && options.startDate > options.endDate) {
+      throw new BadRequestError('startDate must not be after endDate');
+    }
 
     if (this.adsSyncInFlight.has(customerId)) {
       throw new ConflictError('An ads campaign sync is already in progress for this workspace');
@@ -959,26 +1110,33 @@ export class IntegrationsService {
       const syncedCampaigns: Array<Record<string, unknown>> = [];
       const errors: Array<{ platform: 'meta' | 'google'; message: string }> = [];
 
-      if (metaSource?.connected && metaSource.externalAccountId) {
+      const { adAccountId: metaAdAccountId, accessToken: metaAccessToken } =
+        this.resolveMetaAdAccountAndToken(ws, metaSource ?? null);
+
+      if (metaSource?.connected && metaAdAccountId) {
         try {
           if (metaSource.tokenExpiresAt && metaSource.tokenExpiresAt.getTime() <= Date.now()) {
             throw new UnauthorizedError('Meta Ads token has expired. Please reconnect Meta Ads.');
           }
-          const creds = this.decryptSourceCredentials(metaSource.credentialsEncrypted);
-          if (!creds.accessToken) {
+          if (!metaAccessToken) {
             throw new UnauthorizedError('Meta Ads access token is missing. Please reconnect Meta Ads.');
           }
 
           const metaCampaigns = await this.metaClient.getAdCampaignsWithInsights({
-            adAccountId: metaSource.externalAccountId,
-            accessToken: creds.accessToken,
+            adAccountId: metaAdAccountId,
+            accessToken: metaAccessToken,
+            ...(options?.startDate && options?.endDate
+              ? { since: options.startDate, until: options.endDate }
+              : { datePreset: options?.datePreset || 'last_30d' }),
           });
           for (const c of metaCampaigns) {
             const insight = c.insights?.data?.[0];
             const impressions = Number(insight?.impressions ?? 0);
             const clicks = Number(insight?.clicks ?? 0);
             const spend = Number(insight?.spend ?? 0);
+            const metaLeads = extractMetaLeadCount(insight?.actions);
             const dailyBudget = c.daily_budget ? Number((Number(c.daily_budget) / 100).toFixed(2)) : 0;
+            const cpl = metaLeads > 0 ? Number((spend / metaLeads).toFixed(2)) : 0;
             syncedCampaigns.push({
               id: c.id,
               platform: 'meta',
@@ -989,9 +1147,12 @@ export class IntegrationsService {
               impressions,
               clicks,
               spend,
-              leadsCount: 0,
+              metaLeads,
+              leadsCount: metaLeads,
               ctr: impressions > 0 ? Number(((clicks / impressions) * 100).toFixed(2)) : 0,
-              cpl: 0,
+              cpl,
+              ...(insight?.date_start ? { dateStart: insight.date_start } : {}),
+              ...(insight?.date_stop ? { dateStop: insight.date_stop } : {}),
               syncedAt: new Date().toISOString(),
             });
           }
@@ -1005,7 +1166,7 @@ export class IntegrationsService {
           errors.push({ platform: 'meta', message });
           await prisma.leadSource.update({
             where: { customerId_sourceKey: { customerId, sourceKey: 'meta_ads' } },
-            data: { lastTestStatus: 'Sync Error' },
+            data: { lastTestStatus: this.classifyMetaSyncErrorStatus(err) },
           });
         }
       }
@@ -1086,6 +1247,213 @@ export class IntegrationsService {
       };
     } finally {
       this.adsSyncInFlight.delete(customerId);
+    }
+  }
+
+  async getMetaAdsAnalytics(
+    actor: IntegrationActorContext,
+    query: z.infer<typeof metaAdsAnalyticsQuerySchema> = {}
+  ) {
+    const prisma = this.getPrisma();
+    const customerId = this.requireCustomerId(actor);
+
+    if (query.startDate && query.endDate && query.startDate > query.endDate) {
+      throw new BadRequestError('startDate must not be after endDate');
+    }
+
+    const startDate = query.startDate ? new Date(`${query.startDate}T00:00:00.000Z`) : undefined;
+    const endDate = query.endDate ? new Date(`${query.endDate}T23:59:59.999Z`) : undefined;
+
+    const [ws, metaSource] = await Promise.all([
+      prisma.metaAdsWorkspace.findUnique({ where: { customerId } }),
+      prisma.leadSource.findUnique({
+        where: { customerId_sourceKey: { customerId, sourceKey: 'meta_ads' } },
+        select: {
+          connected: true,
+          externalAccountId: true,
+          tokenExpiresAt: true,
+          lastSyncAt: true,
+          lastTestStatus: true,
+          metadata: true,
+          credentialsEncrypted: true,
+        },
+      }),
+    ]);
+
+    let campaigns = this.normalizeCampaignsSnapshot(ws?.campaignsSnapshot);
+    let metaInsightsSource: 'Meta Marketing API' | 'Synced Snapshot' = 'Synced Snapshot';
+    let metaSyncWarning: string | null = null;
+
+    if (query.refresh === 'true' && metaSource?.connected) {
+      const { adAccountId, accessToken } = this.resolveMetaAdAccountAndToken(ws, metaSource);
+      if (adAccountId && accessToken) {
+        if (metaSource.tokenExpiresAt && metaSource.tokenExpiresAt.getTime() <= Date.now()) {
+          metaSyncWarning = 'Meta Ads token has expired. Showing last synced snapshot.';
+        } else {
+          try {
+            const insightRows = await this.metaClient.getAdCampaignInsights({
+              adAccountId,
+              accessToken,
+              ...(query.startDate && query.endDate
+                ? { since: query.startDate, until: query.endDate }
+                : { datePreset: 'last_30d' }),
+            });
+            const byId = new Map<string, Record<string, unknown>>();
+            for (const c of campaigns) {
+              if (typeof c.id === 'string') byId.set(c.id, { ...c });
+            }
+            for (const row of insightRows) {
+              if (!row.campaign_id) continue;
+              const existing = byId.get(row.campaign_id) ?? {
+                id: row.campaign_id,
+                platform: 'meta',
+                name: row.campaign_name || row.campaign_id,
+                status: 'ACTIVE',
+              };
+              const impressions = Number(row.impressions ?? 0);
+              const clicks = Number(row.clicks ?? 0);
+              const spend = Number(row.spend ?? 0);
+              const metaLeads = extractMetaLeadCount(row.actions);
+              byId.set(row.campaign_id, {
+                ...existing,
+                name: row.campaign_name || existing.name,
+                impressions,
+                clicks,
+                spend,
+                metaLeads,
+                leadsCount: metaLeads,
+                ctr: impressions > 0 ? Number(((clicks / impressions) * 100).toFixed(2)) : 0,
+                cpl: metaLeads > 0 ? Number((spend / metaLeads).toFixed(2)) : 0,
+                dateStart: row.date_start,
+                dateStop: row.date_stop,
+              });
+            }
+            campaigns = Array.from(byId.values());
+            metaInsightsSource = 'Meta Marketing API';
+          } catch (err) {
+            metaSyncWarning = err instanceof Error ? err.message : 'Meta Insights refresh failed';
+          }
+        }
+      }
+    }
+
+    if (query.campaignId) {
+      campaigns = campaigns.filter((c) => String(c.id) === query.campaignId);
+    }
+
+    const attribution = await this.computeAdsAttribution(customerId, campaigns, {
+      startDate,
+      endDate,
+      campaignId: query.campaignId,
+    });
+
+    let totalSpend = 0;
+    let totalImpressions = 0;
+    let totalClicks = 0;
+    let totalMetaLeads = 0;
+
+    const breakdown = campaigns.map((c) => {
+      const id = String(c.id ?? '');
+      const spend = Number(c.spend ?? 0);
+      const impressions = Number(c.impressions ?? 0);
+      const clicks = Number(c.clicks ?? 0);
+      const metaLeads = Number(c.metaLeads ?? c.leadsCount ?? 0);
+      const crmStats = attribution.byCampaign[id] ?? {
+        leadsCount: 0,
+        repliedCount: 0,
+        bookedCount: 0,
+      };
+      const effectiveLeads = Math.max(metaLeads, crmStats.leadsCount);
+      const cpl = effectiveLeads > 0 ? Number((spend / effectiveLeads).toFixed(2)) : 0;
+      const ctr = impressions > 0 ? Number(((clicks / impressions) * 100).toFixed(2)) : 0;
+      const conversionRate =
+        effectiveLeads > 0 ? Number(((crmStats.bookedCount / effectiveLeads) * 100).toFixed(2)) : 0;
+
+      totalSpend += spend;
+      totalImpressions += impressions;
+      totalClicks += clicks;
+      totalMetaLeads += metaLeads;
+
+      return {
+        id,
+        name: String(c.name ?? id),
+        platform: String(c.platform ?? 'meta'),
+        status: String(c.status ?? 'PAUSED'),
+        meta: {
+          spend: Number(spend.toFixed(2)),
+          impressions,
+          clicks,
+          ctr,
+          leads: metaLeads,
+          ...(c.dateStart ? { dateStart: String(c.dateStart) } : {}),
+          ...(c.dateStop ? { dateStop: String(c.dateStop) } : {}),
+        },
+        crm: {
+          leads: crmStats.leadsCount,
+          replies: crmStats.repliedCount,
+          bookings: crmStats.bookedCount,
+          conversionRate,
+        },
+        cpl,
+      };
+    });
+
+    const totalLeads = Math.max(totalMetaLeads, attribution.totalLeads);
+    const totalCtr =
+      totalImpressions > 0 ? Number(((totalClicks / totalImpressions) * 100).toFixed(2)) : 0;
+    const totalCpl = totalLeads > 0 ? Number((totalSpend / totalLeads).toFixed(2)) : 0;
+    const overallConversionRate =
+      totalLeads > 0 ? Number(((attribution.bookedAppointments / totalLeads) * 100).toFixed(2)) : 0;
+
+    return {
+      customerId,
+      connected: Boolean(metaSource?.connected || ws?.connected),
+      adAccountId: ws?.adAccountId ?? metaSource?.externalAccountId ?? null,
+      lastSyncAt: metaSource?.lastSyncAt ?? null,
+      status: metaSource?.lastTestStatus ?? null,
+      ...(metaSyncWarning ? { metaSyncWarning } : {}),
+      dateRange: {
+        startDate: query.startDate ?? null,
+        endDate: query.endDate ?? null,
+      },
+      summary: {
+        totalSpend: Number(totalSpend.toFixed(2)),
+        totalImpressions,
+        totalClicks,
+        ctr: totalCtr,
+        metaLeads: totalMetaLeads,
+        crmLeads: attribution.totalLeads,
+        totalLeads,
+        cpl: totalCpl,
+        replies: attribution.repliedLeads,
+        bookings: attribution.bookedAppointments,
+        conversionRate: overallConversionRate,
+      },
+      campaigns: breakdown,
+      sources: {
+        metaInsights: metaInsightsSource,
+        crmMetrics: 'CRM Database (PostgreSQL)',
+      },
+    };
+  }
+
+  async runScheduledMetaAdsSync(): Promise<void> {
+    const prisma = this.getPrisma();
+    const workspaces = await prisma.metaAdsWorkspace.findMany({
+      where: { connected: true },
+      select: { customerId: true },
+    });
+
+    for (const ws of workspaces) {
+      try {
+        await this.syncAdsCampaigns({
+          userId: 'system-scheduler',
+          role: 'CUSTOMER_ADMIN',
+          tenantCustomerId: ws.customerId,
+        });
+      } catch {
+        // Individual tenant sync failures are recorded on LeadSource.lastTestStatus
+      }
     }
   }
 
@@ -1189,16 +1557,53 @@ export class IntegrationsService {
     const customerId = this.requireCustomerId(actor);
     const dedupKey = `${customerId}:${dto.eventId}`;
 
+    const dedupExternalId = `capi_${dto.eventId}`;
+
     if (this.capiSentEvents.has(dedupKey)) {
       return { deduplicated: true, eventId: dto.eventId, eventsReceived: 0 };
     }
 
-    const [ws, metaSource] = await Promise.all([
+    const receiptModel = (prisma as unknown as {
+      inboundEventReceipt?: {
+        findUnique?: (args: unknown) => Promise<{ id: string } | null>;
+        create?: (args: unknown) => Promise<unknown>;
+      };
+    }).inboundEventReceipt;
+
+    if (typeof receiptModel?.findUnique === 'function') {
+      const existingReceipt = await receiptModel
+        .findUnique({
+          where: {
+            customerId_externalEventId: {
+              customerId,
+              externalEventId: dedupExternalId,
+            },
+          },
+          select: { id: true },
+        })
+        .catch(() => null);
+      if (existingReceipt) {
+        this.capiSentEvents.add(dedupKey);
+        return { deduplicated: true, eventId: dto.eventId, eventsReceived: 0 };
+      }
+    }
+
+    const [ws, metaSource, leadRow] = await Promise.all([
       prisma.metaAdsWorkspace.findUnique({ where: { customerId } }),
       prisma.leadSource.findUnique({
         where: { customerId_sourceKey: { customerId, sourceKey: 'meta_ads' } },
       }),
+      dto.leadId && typeof prisma.lead?.findFirst === 'function'
+        ? prisma.lead.findFirst({
+            where: { id: dto.leadId, customerId, deletedAt: null },
+            select: { phone: true, email: true, attributionMeta: true, externalAdId: true },
+          })
+        : Promise.resolve(null),
     ]);
+
+    if (dto.leadId && !leadRow) {
+      throw new NotFoundError('Lead not found in this workspace');
+    }
 
     if (ws && !ws.conversionFeedback) {
       throw new BadRequestError('Meta Conversion Feedback is disabled for this workspace');
@@ -1210,8 +1615,39 @@ export class IntegrationsService {
       throw new UnauthorizedError('Meta Ads token has expired. Please reconnect Meta Ads.');
     }
     const creds = this.decryptSourceCredentials(metaSource.credentialsEncrypted);
-    if (!creds.accessToken) {
+    const capiToken = creds.marketingAccessToken || creds.accessToken;
+    if (!capiToken) {
       throw new UnauthorizedError('Meta Ads access token is missing');
+    }
+
+    const leadAttr =
+      leadRow?.attributionMeta && typeof leadRow.attributionMeta === 'object'
+        ? (leadRow.attributionMeta as Record<string, unknown>)
+        : {};
+    const leadRawMeta =
+      leadAttr.rawMeta && typeof leadAttr.rawMeta === 'object'
+        ? (leadAttr.rawMeta as Record<string, unknown>)
+        : {};
+    const leadLatestMeta =
+      leadAttr.latestMeta && typeof leadAttr.latestMeta === 'object'
+        ? (leadAttr.latestMeta as Record<string, unknown>)
+        : {};
+    const resolvedPhone = dto.phone || leadRow?.phone || undefined;
+    const resolvedEmail = dto.email || leadRow?.email || undefined;
+    const resolvedCtwaClid =
+      dto.ctwaClid ||
+      (typeof leadAttr.ctwaClid === 'string'
+        ? leadAttr.ctwaClid
+        : typeof leadLatestMeta.ctwaClid === 'string'
+        ? leadLatestMeta.ctwaClid
+        : typeof leadRawMeta.ctwaClid === 'string'
+        ? leadRawMeta.ctwaClid
+        : undefined);
+
+    if (!resolvedPhone && !resolvedEmail && !resolvedCtwaClid) {
+      throw new BadRequestError(
+        'Lead has no phone, email, or ctwaClid identifier for Meta CAPI'
+      );
     }
 
     const metadata = (metaSource.metadata ?? {}) as Record<string, unknown>;
@@ -1225,20 +1661,56 @@ export class IntegrationsService {
         ? { value: dto.value, currency: (dto.currency || 'USD').toUpperCase() }
         : undefined;
 
-    const result = await this.metaClient.sendConversionEvent({
-      pixelId,
-      accessToken: creds.accessToken,
-      eventName: dto.eventName,
-      eventTime: Math.floor(Date.now() / 1000),
-      eventId: dto.eventId,
-      actionSource: 'business_messaging',
-      ...(dto.phone ? { phone: dto.phone } : {}),
-      ...(dto.email ? { email: dto.email } : {}),
-      ...(dto.ctwaClid ? { ctwaClid: dto.ctwaClid } : {}),
-      ...(customData ? { customData } : {}),
-    });
+    let result: { events_received?: number; fbtrace_id?: string } | null = null;
+    let lastErr: unknown = null;
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        result = await this.metaClient.sendConversionEvent({
+          pixelId,
+          accessToken: capiToken,
+          eventName: dto.eventName,
+          eventTime: Math.floor(Date.now() / 1000),
+          eventId: dto.eventId,
+          actionSource: 'business_messaging',
+          ...(resolvedPhone ? { phone: resolvedPhone } : {}),
+          ...(resolvedEmail ? { email: resolvedEmail } : {}),
+          ...(resolvedCtwaClid ? { ctwaClid: resolvedCtwaClid } : {}),
+          ...(customData ? { customData } : {}),
+        });
+        break;
+      } catch (err) {
+        lastErr = err;
+        const status = (err as { statusCode?: number }).statusCode;
+        const retryable = status === undefined || status === 429 || status >= 500;
+        if (!retryable || attempt >= 3) {
+          throw err;
+        }
+        const delayMs = this.env.NODE_ENV === 'test' ? 10 : 300 * 2 ** (attempt - 1);
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+    if (!result) {
+      throw lastErr;
+    }
 
     this.capiSentEvents.add(dedupKey);
+    if (typeof receiptModel?.create === 'function') {
+      await receiptModel
+        .create({
+          data: {
+            customerId,
+            externalEventId: dedupExternalId,
+            eventType: 'meta_capi',
+            status: 'processed',
+            responseSummary: {
+              eventName: dto.eventName,
+              eventsReceived: result.events_received ?? 1,
+              fbtraceId: result.fbtrace_id ?? null,
+            } as Prisma.InputJsonValue,
+          },
+        })
+        .catch(() => {});
+    }
     return {
       deduplicated: false,
       eventId: dto.eventId,
@@ -1394,15 +1866,37 @@ export class IntegrationsService {
   ) {
     const prisma = this.getPrisma();
     const customerId = this.requireCustomerId(actor);
+    await this.assertSafeInstagramReplyLinks(customerId, [dto.publicReply, dto.privateReply]);
     return prisma.instagramCommentRule.create({
       data: {
         customerId,
         keyword: dto.keyword,
         publicReply: dto.publicReply ?? null,
         privateReply: dto.privateReply,
+        trigger: dto.trigger,
         enabled: dto.enabled,
       },
     });
+  }
+
+  /** Rejects replies whose WhatsApp links are malformed, unsafe or point at a number that is not the workspace's own. */
+  private async assertSafeInstagramReplyLinks(
+    customerId: string,
+    texts: Array<string | null | undefined>
+  ): Promise<void> {
+    let phone: string | null | undefined;
+    for (const text of texts) {
+      if (!text) continue;
+      // Replies without any WhatsApp link need no business-number lookup.
+      let rendered = renderReplyWithWhatsAppLink(text, null);
+      if (!rendered.ok) {
+        if (phone === undefined) phone = await resolveWorkspaceBusinessPhone(this.getPrisma(), customerId);
+        rendered = renderReplyWithWhatsAppLink(text, phone);
+      }
+      if (!rendered.ok) {
+        throw new BadRequestError(`Invalid WhatsApp link in Instagram reply: ${rendered.reasons.join('; ')}`);
+      }
+    }
   }
 
   async deleteInstagramRule(id: string, actor: IntegrationActorContext) {
@@ -1500,15 +1994,22 @@ export class IntegrationsService {
           ? { customerId: actor.tenantCustomerId }
           : {}),
       },
-      select: { id: true },
+      select: { id: true, customerId: true, publicReply: true, privateReply: true },
     });
     if (!existing) throw new NotFoundError('Instagram comment rule not found');
+    if (dto.publicReply !== undefined || dto.privateReply !== undefined) {
+      await this.assertSafeInstagramReplyLinks(existing.customerId, [
+        dto.publicReply !== undefined ? dto.publicReply : existing.publicReply,
+        dto.privateReply !== undefined ? dto.privateReply : existing.privateReply,
+      ]);
+    }
     return prisma.instagramCommentRule.update({
       where: { id: existing.id },
       data: {
         ...(dto.keyword !== undefined ? { keyword: dto.keyword } : {}),
         ...(dto.publicReply !== undefined ? { publicReply: dto.publicReply } : {}),
         ...(dto.privateReply !== undefined ? { privateReply: dto.privateReply } : {}),
+        ...(dto.trigger !== undefined ? { trigger: dto.trigger } : {}),
         ...(dto.enabled !== undefined ? { enabled: dto.enabled } : {}),
       },
     });
@@ -2347,6 +2848,7 @@ export class IntegrationsService {
   ) {
     this.requireCustomerId(actor);
     let userAccessToken = dto.accessToken || '';
+    let expiresInSeconds: number | undefined;
     if (dto.code) {
       const exchanged = await this.metaClient.exchangeOAuthCode({
         code: dto.code,
@@ -2354,20 +2856,56 @@ export class IntegrationsService {
         allowEnvRedirectFallback: true,
       });
       userAccessToken = exchanged.access_token;
+      expiresInSeconds = exchanged.expires_in;
       try {
         const ll = await this.metaClient.exchangeLongLivedToken({ accessToken: userAccessToken });
-        if (ll.access_token) userAccessToken = ll.access_token;
+        if (ll.access_token) {
+          userAccessToken = ll.access_token;
+          expiresInSeconds = ll.expires_in ?? expiresInSeconds;
+        }
       } catch {
         // Keep initial token if long-lived exchange is not applicable
       }
     }
 
-    const pages = await this.metaClient.listUserPages({ accessToken: userAccessToken });
+    const [pages, permissions, debugInfo] = await Promise.all([
+      this.metaClient.listUserPages({ accessToken: userAccessToken }),
+      typeof this.metaClient.getTokenPermissions === 'function'
+        ? this.metaClient.getTokenPermissions({ accessToken: userAccessToken }).catch(() => [])
+        : Promise.resolve([]),
+      typeof this.metaClient.getTokenDebugInfo === 'function'
+        ? this.metaClient.getTokenDebugInfo({ inputToken: userAccessToken }).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    if (debugInfo && !debugInfo.isValid) {
+      throw new UnauthorizedError('Meta OAuth token is invalid or expired');
+    }
+
+    const grantedPermissions = permissions
+      .filter((p) => p.status === 'granted')
+      .map((p) => p.permission);
+    const requiredPerms = ['pages_show_list', 'leads_retrieval'];
+    const missingPermissions =
+      grantedPermissions.length > 0
+        ? requiredPerms.filter((req) => !grantedPermissions.includes(req))
+        : [];
+
+    const tokenExpiresAt = debugInfo?.expiresAt
+      ? new Date(debugInfo.expiresAt).toISOString()
+      : expiresInSeconds
+      ? new Date(Date.now() + expiresInSeconds * 1000).toISOString()
+      : new Date(Date.now() + 60 * 24 * 60 * 60 * 1000).toISOString();
+
     return {
       userAccessToken,
+      tokenExpiresAt,
+      grantedPermissions,
+      missingPermissions,
       pages: pages.map((p) => ({
         id: p.id,
         name: p.name,
+        tasks: p.tasks ?? [],
         instagramBusinessAccount: p.instagram_business_account || null,
       })),
     };
@@ -2383,6 +2921,24 @@ export class IntegrationsService {
     const selectedPage = pages.find((p) => p.id === dto.pageId);
     if (!selectedPage) {
       throw new NotFoundError('Selected Facebook Page was not found for this Meta account');
+    }
+
+    if (
+      typeof (prisma as unknown as { leadSource?: { findFirst?: unknown } }).leadSource
+        ?.findFirst === 'function'
+    ) {
+      const conflictingPage = await prisma.leadSource.findFirst({
+        where: {
+          sourceKey: 'meta_ads',
+          connected: true,
+          externalAccountId: selectedPage.id,
+          customerId: { not: customerId },
+        },
+        select: { customerId: true },
+      });
+      if (conflictingPage) {
+        throw new ConflictError('This Facebook Page is already connected to another workspace');
+      }
     }
 
     const pageAccessToken = selectedPage.access_token || dto.userAccessToken;
@@ -2402,26 +2958,49 @@ export class IntegrationsService {
     const existing = await prisma.leadSource.findUnique({
       where: { customerId_sourceKey: { customerId, sourceKey: 'meta_ads' } },
     });
+    const prevCreds = this.decryptSourceCredentials(existing?.credentialsEncrypted);
+    const prevMeta =
+      existing?.metadata && typeof existing.metadata === 'object'
+        ? (existing.metadata as Record<string, unknown>)
+        : {};
     const existingMapping =
       existing?.fieldMapping && typeof existing.fieldMapping === 'object'
         ? (existing.fieldMapping as Record<string, unknown>)
         : {};
 
+    const connectedWhatsApp =
+      typeof (prisma as unknown as { channelAccount?: { findFirst?: unknown } }).channelAccount
+        ?.findFirst === 'function'
+        ? await prisma.channelAccount
+            .findFirst({
+              where: { customerId, channelType: 'WhatsApp', status: 'connected' },
+              select: { wabaId: true, phoneNumberId: true },
+            })
+            .catch(() => null)
+        : null;
+
     const credentialsEncrypted = {
       encrypted: encryptSecret(
         JSON.stringify({
+          ...prevCreds,
           pageId: selectedPage.id,
+          pageAccessToken,
           accessToken: pageAccessToken,
         }),
         this.env
       ),
     } as Prisma.InputJsonValue;
 
+    const tokenExpiresAt = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000);
+
     const metadata = {
+      ...prevMeta,
       pageId: selectedPage.id,
       pageName: selectedPage.name,
+      pageTasks: selectedPage.tasks ?? [],
       instagramAccountId: selectedPage.instagram_business_account?.id ?? null,
       instagramUsername: selectedPage.instagram_business_account?.username ?? null,
+      wabaId: connectedWhatsApp?.wabaId ?? null,
       webhookSubscribed: subRes.success,
       leadForms,
     };
@@ -2432,6 +3011,7 @@ export class IntegrationsService {
         connected: true,
         enabled: true,
         externalAccountId: selectedPage.id,
+        tokenExpiresAt,
         metadata: metadata as Prisma.InputJsonValue,
         credentialsEncrypted,
         fieldMapping: { ...existingMapping, pageId: selectedPage.id } as Prisma.InputJsonValue,
@@ -2445,6 +3025,7 @@ export class IntegrationsService {
         connected: true,
         enabled: true,
         externalAccountId: selectedPage.id,
+        tokenExpiresAt,
         metadata: metadata as Prisma.InputJsonValue,
         credentialsEncrypted,
         fieldMapping: { pageId: selectedPage.id } as Prisma.InputJsonValue,

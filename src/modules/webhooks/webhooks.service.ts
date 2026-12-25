@@ -10,6 +10,7 @@ import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { enqueueMetaWebhookEventJob } from '../../queues';
 import { realtimeEmitter } from '../../realtime/socket';
+import { upsertSharedLeadSafe } from '../leads/sharedLead.utils';
 import { upsertMetaTemplatesForCustomer } from '../templates/templates.service';
 
 export interface InboundMessageHookPayload {
@@ -44,7 +45,19 @@ export interface InstagramCommentHookPayload {
   commentId: string;
   mediaId?: string;
   commenterUsername?: string;
+  commenterId?: string;
   text: string;
+  /** Comment creation time (webhook entry.time), used for the 7-day private-reply window. */
+  commentCreatedAt?: Date;
+}
+
+export interface InstagramMessageHookPayload {
+  igAccountId: string;
+  senderId: string;
+  messageId: string;
+  text?: string;
+  unsupported?: boolean;
+  timestamp?: Date;
 }
 
 interface MetaWhatsAppRawMessage {
@@ -63,6 +76,14 @@ interface MetaWhatsAppRawMessage {
   reaction?: { message_id?: string; emoji?: string };
   interactive?: { type?: string; button_reply?: { title?: string }; list_reply?: { title?: string } };
   contacts?: Array<{ name?: { formatted_name?: string } }>;
+  referral?: {
+    source_url?: string;
+    source_id?: string;
+    source_type?: string;
+    headline?: string;
+    body?: string;
+    ctwa_clid?: string;
+  };
   history_context?: { status?: string; from_me?: boolean };
 }
 
@@ -70,6 +91,20 @@ interface MetaWebhookPayload {
   object?: string;
   entry?: Array<{
     id?: string;
+    time?: number;
+    messaging?: Array<{
+      sender?: { id?: string };
+      recipient?: { id?: string };
+      timestamp?: number;
+      message?: {
+        mid?: string;
+        text?: string;
+        is_echo?: boolean;
+        is_deleted?: boolean;
+        is_unsupported?: boolean;
+        attachments?: unknown[];
+      };
+    }>;
     changes?: Array<{
       field?: string;
       value?: {
@@ -326,6 +361,7 @@ export class WebhooksService {
   private onInboundReply?: (payload: { customerId: string; phone: string }) => Promise<void>;
   private onMetaLeadGen?: (payload: MetaLeadGenHookPayload) => Promise<void>;
   private onInstagramComment?: (payload: InstagramCommentHookPayload) => Promise<void>;
+  private onInstagramMessage?: (payload: InstagramMessageHookPayload) => Promise<void>;
 
   private readonly metaClient: MetaGraphClient;
 
@@ -357,6 +393,10 @@ export class WebhooksService {
 
   setMetaLeadGenHandler(handler: (payload: MetaLeadGenHookPayload) => Promise<void>): void {
     this.onMetaLeadGen = handler;
+  }
+
+  setInstagramMessageHandler(handler: (payload: InstagramMessageHookPayload) => Promise<void>): void {
+    this.onInstagramMessage = handler;
   }
 
   setInstagramCommentHandler(
@@ -594,9 +634,38 @@ export class WebhooksService {
     let processedStatuses = 0;
     let processedLeadGen = 0;
     let processedComments = 0;
+    let processedInstagramMessages = 0;
     let processedTemplateUpdates = 0;
+    // First retryable automation error: everything else in the payload is still processed,
+    // then the error is re-thrown so the webhook event is marked failed and retried.
+    let deferredError: unknown = null;
 
     for (const entry of payload.entry ?? []) {
+      // Instagram DMs arrive as entry.messaging[] (not entry.changes[])
+      if (payload.object === 'instagram' && Array.isArray(entry.messaging) && entry.id) {
+        for (const ev of entry.messaging) {
+          const msg = ev.message;
+          const senderId = ev.sender?.id;
+          // skip echoes of our own replies, deletions, reads/reactions (no message) and malformed events
+          if (!msg || !msg.mid || !senderId || msg.is_echo || msg.is_deleted) continue;
+          if (this.onInstagramMessage) {
+            try {
+              await this.onInstagramMessage({
+                igAccountId: entry.id,
+                senderId,
+                messageId: msg.mid,
+                text: msg.text,
+                unsupported: Boolean(msg.is_unsupported) || (!msg.text && Boolean(msg.attachments?.length)),
+                timestamp: typeof ev.timestamp === 'number' ? new Date(ev.timestamp) : undefined,
+              });
+            } catch (err) {
+              deferredError = deferredError ?? err;
+            }
+          }
+          processedInstagramMessages += 1;
+        }
+      }
+
       for (const change of entry.changes ?? []) {
         const value = change.value;
         if (!value) continue;
@@ -616,13 +685,19 @@ export class WebhooksService {
 
         if (payload.object === 'instagram' && change.field === 'comments' && value.id && value.text) {
           if (this.onInstagramComment && entry.id) {
-            await this.onInstagramComment({
-              igAccountId: entry.id,
-              commentId: value.id,
-              mediaId: value.media?.id,
-              commenterUsername: value.from?.username || value.from?.id || 'instagram_user',
-              text: value.text,
-            }).catch(() => {});
+            try {
+              await this.onInstagramComment({
+                igAccountId: entry.id,
+                commentId: value.id,
+                mediaId: value.media?.id,
+                commenterUsername: value.from?.username || value.from?.id || 'instagram_user',
+                commenterId: value.from?.id,
+                text: value.text,
+                commentCreatedAt: typeof entry.time === 'number' ? new Date(entry.time * 1000) : undefined,
+              });
+            } catch (err) {
+              deferredError = deferredError ?? err;
+            }
           }
           processedComments += 1;
           continue;
@@ -1104,6 +1179,53 @@ export class WebhooksService {
               }
             }
 
+            if (msg.referral && (msg.referral.ctwa_clid || msg.referral.source_id || msg.referral.source_url)) {
+              const digits = msg.from.replace(/\D/g, '');
+              const normalizedPhone = digits ? `+${digits}` : msg.from;
+              const ctwaRawMeta: Record<string, unknown> = {
+                channel: 'Click-to-WhatsApp',
+                ...(msg.referral.ctwa_clid ? { ctwaClid: msg.referral.ctwa_clid } : {}),
+                ...(msg.referral.source_id ? { externalAdId: msg.referral.source_id } : {}),
+                ...(msg.referral.source_type ? { sourceType: msg.referral.source_type } : {}),
+                ...(msg.referral.source_url ? { sourceUrl: msg.referral.source_url } : {}),
+                ...(msg.referral.headline ? { headline: msg.referral.headline } : {}),
+                ...(msg.referral.body ? { body: msg.referral.body } : {}),
+                capturedAt: now.toISOString(),
+              };
+
+              if (typeof (prisma as unknown as { lead?: { findFirst?: unknown } }).lead?.findFirst === 'function') {
+                const upsertedLead = await upsertSharedLeadSafe(
+                  prisma,
+                  {
+                    customerId: channelAccount.customerId,
+                    name: senderProfileName ? senderProfileName.slice(0, 191) : normalizedPhone,
+                    phone: normalizedPhone,
+                    source: 'Click-to-WhatsApp',
+                    attribution: {
+                      externalAdId: msg.referral.source_id ?? null,
+                      platform: 'Click-to-WhatsApp',
+                      inquiryMessage: msg.referral.headline || bodyText || null,
+                      rawMeta: ctwaRawMeta,
+                    },
+                  },
+                  'merge_preserve'
+                ).catch(() => null);
+
+                if (
+                  upsertedLead?.lead?.id &&
+                  !conversation.leadId &&
+                  typeof prisma.conversation?.update === 'function'
+                ) {
+                  await prisma.conversation
+                    .update({
+                      where: { id: conversation.id },
+                      data: { leadId: upsertedLead.lead.id },
+                    })
+                    .catch(() => {});
+                }
+              }
+            }
+
             let createdMsg;
             try {
               createdMsg = await prisma.message.create({
@@ -1324,6 +1446,8 @@ export class WebhooksService {
       }
     }
 
+    if (deferredError) throw deferredError;
+
     return {
       received: true,
       processedMessages,
@@ -1333,6 +1457,7 @@ export class WebhooksService {
       processedStatuses,
       processedLeadGen,
       processedComments,
+      processedInstagramMessages,
       processedTemplateUpdates,
     };
   }

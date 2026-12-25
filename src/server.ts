@@ -1,7 +1,6 @@
 import http from 'node:http';
 import { createApp } from './app';
 import { MetaGraphClient } from './common/services/metaGraphClient';
-import { decryptSecret } from './common/utils/crypto';
 import { HandoverService } from './modules/handover/handover.service';
 import { SubscriptionService } from './modules/subscriptions/subscription.service';
 import { QuotaService } from './modules/quota/quota.service';
@@ -16,7 +15,9 @@ import { AutomationsService } from './modules/automations/automations.service';
 import { CampaignsService } from './modules/campaigns/campaigns.service';
 import { TelegramDispatchService } from './modules/campaigns/telegramDispatch.service';
 import { GoogleService } from './modules/google/google.service';
-import { IngestService, normalizePhoneE164 } from './modules/ingest/ingest.service';
+import { IngestService } from './modules/ingest/ingest.service';
+import { InstagramService } from './modules/instagram/instagram.service';
+import { LeadAssignmentService } from './modules/leads/leadAssignment.service';
 import { IntegrationsService } from './modules/integrations/integrations.service';
 import { PaymentsService } from './modules/payments/payments.service';
 import { WalletService } from './modules/wallet/wallet.service';
@@ -82,101 +83,23 @@ webhooksService.setMetaLeadGenHandler(async (leadGen) => {
   await enqueueMetaLeadGenJob(leadGen);
 });
 
+const instagramService = new InstagramService(
+  getPrismaClient,
+  env,
+  metaClient,
+  ingestService,
+  new LeadAssignmentService(getPrismaClient),
+  logger
+);
+
+// Retryable Graph failures throw => the webhook event is marked failed and retried; every event is
+// idempotent (InstagramCommentLog.eventKey), so a retry never replies twice.
 webhooksService.setInstagramCommentHandler(async (comment) => {
-  const prisma = getPrismaClient();
-  const metaSources = await prisma.leadSource.findMany({
-    where: { sourceKey: 'meta_ads', enabled: true },
-  });
+  await instagramService.handleComment(comment);
+});
 
-  let targetCustomerId: string | null = null;
-  let pageAccessToken: string | null = null;
-  for (const src of metaSources) {
-    const meta =
-      src.metadata && typeof src.metadata === 'object'
-        ? (src.metadata as { instagramAccountId?: string })
-        : {};
-    if (meta.instagramAccountId !== comment.igAccountId) continue;
-
-    targetCustomerId = src.customerId;
-    if (src.credentialsEncrypted && typeof src.credentialsEncrypted === 'object') {
-      const cipher = (src.credentialsEncrypted as { encrypted?: unknown }).encrypted;
-      if (typeof cipher === 'string' && cipher) {
-        try {
-          const creds = JSON.parse(decryptSecret(cipher, env)) as { accessToken?: string };
-          pageAccessToken = creds.accessToken || null;
-        } catch {
-          pageAccessToken = null;
-        }
-      }
-    }
-    break;
-  }
-
-  if (!targetCustomerId || !pageAccessToken) {
-    logger.warn({ igAccountId: comment.igAccountId }, 'No active Meta Page/IG account matched comment webhook');
-    return;
-  }
-
-  const rules = await prisma.instagramCommentRule.findMany({
-    where: { customerId: targetCustomerId, enabled: true },
-  });
-  const lowerText = comment.text.toLowerCase();
-  const matched = rules.find((r) => lowerText.includes(r.keyword.toLowerCase()));
-  if (!matched) return;
-
-  const now = new Date();
-  const recentLog = await prisma.instagramCommentLog.findFirst({
-    where: {
-      customerId: targetCustomerId,
-      commenter: comment.commenterUsername || 'instagram_user',
-      guardrailExpiresAt: { gt: now },
-    },
-    select: { id: true },
-  });
-  if (recentLog) {
-    await prisma.instagramCommentLog.create({
-      data: {
-        customerId: targetCustomerId,
-        ruleId: matched.id,
-        commenter: comment.commenterUsername || 'instagram_user',
-        postId: comment.mediaId ?? null,
-        keyword: matched.keyword,
-        status: 'Skipped (24h Guardrail)',
-      },
-    });
-    return;
-  }
-
-  let status = 'Replied';
-  try {
-    if (matched.publicReply) {
-      await metaClient.replyToInstagramComment({
-        commentId: comment.commentId,
-        message: matched.publicReply,
-        pageAccessToken,
-      });
-    }
-    await metaClient.sendInstagramPrivateReply({
-      igAccountId: comment.igAccountId,
-      commentId: comment.commentId,
-      message: matched.privateReply,
-      pageAccessToken,
-    });
-  } catch (err) {
-    status = `Failed: ${err instanceof Error ? err.message.slice(0, 100) : 'Graph API error'}`;
-  }
-
-  await prisma.instagramCommentLog.create({
-    data: {
-      customerId: targetCustomerId,
-      ruleId: matched.id,
-      commenter: comment.commenterUsername || 'instagram_user',
-      postId: comment.mediaId ?? null,
-      keyword: matched.keyword,
-      status,
-      guardrailExpiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
-    },
-  });
+webhooksService.setInstagramMessageHandler(async (message) => {
+  await instagramService.handleDirectMessage(message);
 });
 
 async function processMetaLeadGenJob(leadGen: {
@@ -185,151 +108,7 @@ async function processMetaLeadGenJob(leadGen: {
   formId?: string;
   leadgenId: string;
 }): Promise<void> {
-  if (!leadGen.pageId) {
-    logger.warn({ leadgenId: leadGen.leadgenId }, 'Ignoring Meta leadgen webhook missing pageId');
-    return;
-  }
-
-  const prisma = getPrismaClient();
-  const metaSources = await prisma.leadSource.findMany({
-    where: { sourceKey: 'meta_ads', enabled: true },
-  });
-
-  let targetCustomerId: string | null = null;
-  let targetSourceId: string | null = null;
-  let targetMapping: Record<string, unknown> = {};
-  let accessToken: string | null = null;
-
-  for (const src of metaSources) {
-    let creds: { accessToken?: string; pageId?: string } = {};
-    if (src.credentialsEncrypted && typeof src.credentialsEncrypted === 'object') {
-      const cipher = (src.credentialsEncrypted as { encrypted?: unknown }).encrypted;
-      if (typeof cipher === 'string' && cipher) {
-        try {
-          creds = JSON.parse(decryptSecret(cipher, env)) as {
-            accessToken?: string;
-            pageId?: string;
-          };
-        } catch {
-          creds = {};
-        }
-      }
-    }
-    const mapping =
-      src.fieldMapping && typeof src.fieldMapping === 'object'
-        ? (src.fieldMapping as Record<string, unknown> & { pageId?: string })
-        : {};
-    const configuredPageId = String(src.externalAccountId || creds.pageId || mapping.pageId || '').trim();
-    if (configuredPageId && configuredPageId === leadGen.pageId) {
-      targetCustomerId = src.customerId;
-      targetSourceId = src.id;
-      targetMapping = mapping;
-      accessToken = creds.accessToken || null;
-      break;
-    }
-  }
-
-  if (!targetCustomerId) {
-    logger.warn(
-      { pageId: leadGen.pageId, leadgenId: leadGen.leadgenId },
-      'No enabled meta_ads LeadSource matched webhook pageId'
-    );
-    return;
-  }
-  if (!accessToken) {
-    const creds = await whatsappDispatch.resolveWorkspaceCredentials(targetCustomerId);
-    accessToken = creds?.accessToken || null;
-  }
-  if (!accessToken) {
-    logger.warn({ targetCustomerId, pageId: leadGen.pageId }, 'Meta leadgen accessToken unavailable');
-    return;
-  }
-
-  const details = await metaClient.fetchMetaLeadGenDetails({
-    leadgenId: leadGen.leadgenId,
-    accessToken,
-  });
-
-  const fieldMap = new Map<string, string>();
-  const rawFieldDataObj: Record<string, unknown> = {};
-  for (const item of details.field_data ?? []) {
-    if (item.name && item.values?.[0]) {
-      fieldMap.set(item.name.toLowerCase(), item.values[0]);
-      rawFieldDataObj[item.name] = item.values[0];
-    }
-  }
-
-  const mappedData: Record<string, unknown> = { ...rawFieldDataObj };
-  for (const [srcKey, targetField] of Object.entries(targetMapping)) {
-    if (typeof targetField !== 'string' || srcKey === 'pageId') continue;
-    const val = rawFieldDataObj[srcKey] ?? fieldMap.get(srcKey.toLowerCase());
-    if (val !== undefined) {
-      mappedData[targetField] = val;
-    }
-  }
-
-  const rawPhone = String(
-    mappedData.phone ||
-      fieldMap.get('phone_number') ||
-      fieldMap.get('phone') ||
-      fieldMap.get('mobile') ||
-      ''
-  );
-  const phone = normalizePhoneE164(rawPhone);
-  if (!phone) return;
-
-  const name = String(
-    mappedData.name ||
-      fieldMap.get('full_name') ||
-      fieldMap.get('name') ||
-      'Meta Lead Ads Prospect'
-  );
-  const email =
-    (typeof mappedData.email === 'string' && mappedData.email) || fieldMap.get('email') || null;
-  const country =
-    (typeof mappedData.country === 'string' && mappedData.country) ||
-    fieldMap.get('country') ||
-    null;
-
-  const platformStr = String(details.platform || '').toLowerCase();
-  const isInstagram = platformStr.includes('ig') || platformStr.includes('instagram');
-  const resolvedSource = isInstagram ? 'Instagram Lead Ads' : 'Facebook Lead Ads';
-
-  const result = await ingestService.processInboundEvent({
-    customerId: targetCustomerId,
-    leadSourceId: targetSourceId,
-    dto: {
-      externalEventId: `meta_leadgen_${leadGen.leadgenId}`,
-      eventType: 'lead.created',
-      data: {
-        name,
-        phone,
-        email,
-        country,
-        source: resolvedSource,
-        externalLeadId: leadGen.leadgenId,
-        externalCampaignId: details.campaign_id ?? null,
-        externalCampaignName: details.campaign_name ?? null,
-        externalFormId: details.form_id ?? leadGen.formId ?? null,
-        externalAdId: details.ad_id ?? leadGen.adId ?? null,
-        platform: resolvedSource,
-      },
-    },
-  });
-
-  if (targetSourceId && !result.duplicate) {
-    const summary = (result as { summary?: { leadCreated?: boolean } }).summary;
-    await prisma.leadSource
-      .update({
-        where: { id: targetSourceId },
-        data: {
-          ...(summary?.leadCreated ? { receivedCount: { increment: 1 } } : {}),
-          lastSyncAt: new Date(),
-          lastTestStatus: 'Success',
-        },
-      })
-      .catch(() => {});
-  }
+  await instagramService.processLeadGen(leadGen);
 }
 
 registerQueueHandlers({
@@ -353,6 +132,24 @@ registerQueueHandlers({
   },
   onMetaWebhookEventJob: async (data) => {
     await webhooksService.processPersistedWebhookEvent(data.eventId);
+  },
+  onMetaAdsSyncJob: async (data) => {
+    if (data.customerId) {
+      await integrationsService.syncAdsCampaigns(
+        {
+          userId: 'system-scheduler',
+          role: 'CUSTOMER_ADMIN',
+          tenantCustomerId: data.customerId,
+        },
+        {
+          startDate: data.startDate,
+          endDate: data.endDate,
+          datePreset: data.datePreset as never,
+        }
+      );
+      return;
+    }
+    await integrationsService.runScheduledMetaAdsSync();
   },
   onSheetsSyncJob: async () => {
     await integrationsService.runScheduledGoogleSheetsSync();

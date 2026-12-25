@@ -1223,6 +1223,8 @@ model InstagramCommentRule {
   keyword      String   @db.VarChar(128)
   publicReply  String?  @db.Text
   privateReply String   @db.Text
+  // 'comment' | 'dm' | 'both' - which Instagram event the keyword rule listens to
+  trigger      String   @default("comment") @db.VarChar(16)
   enabled      Boolean  @default(true)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
@@ -1242,11 +1244,18 @@ model InstagramCommentLog {
   keyword            String    @db.VarChar(128)
   status             String    @db.VarChar(128)
   guardrailExpiresAt DateTime?
+  eventType          String    @default("comment") @db.VarChar(16)
+  // 'comment:<commentId>' | 'dm:<messageId>' - one automation outcome per Instagram event
+  eventKey           String?   @db.VarChar(160)
+  publicReplyId      String?   @db.VarChar(128)
+  attempts           Int       @default(0)
   createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @default(now()) @updatedAt
 
   customer Customer              @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
   rule     InstagramCommentRule? @relation(fields: [ruleId], references: [id], onDelete: SetNull, onUpdate: Cascade)
 
+  @@unique([customerId, eventKey])
   @@index([customerId, commenter, guardrailExpiresAt])
   @@index([customerId, createdAt])
 }

@@ -101,6 +101,7 @@ export interface MetaPageSummary {
   id: string;
   name: string;
   access_token?: string;
+  tasks?: string[];
   instagram_business_account?: {
     id: string;
     username?: string;
@@ -124,6 +125,48 @@ export interface MetaDebugTokenData {
   granular_scopes?: Array<{ scope: string; target_ids?: string[] }>;
 }
 
+export interface MetaAdInsightAction {
+  action_type: string;
+  value?: string;
+}
+
+export interface MetaAdInsightRow {
+  campaign_id?: string;
+  campaign_name?: string;
+  spend?: string;
+  impressions?: string;
+  clicks?: string;
+  actions?: MetaAdInsightAction[];
+  date_start?: string;
+  date_stop?: string;
+}
+
+export interface MetaAdCampaignSummary {
+  id: string;
+  name: string;
+  status: string;
+  effective_status?: string;
+  daily_budget?: string;
+  lifetime_budget?: string;
+  insights?: { data?: MetaAdInsightRow[] };
+}
+
+export function extractMetaLeadCount(actions?: MetaAdInsightAction[]): number {
+  if (!Array.isArray(actions) || actions.length === 0) return 0;
+  const byType = new Map<string, number>();
+  for (const action of actions) {
+    const val = Number(action.value ?? 0);
+    if (Number.isFinite(val) && val > 0) {
+      byType.set(action.action_type, (byType.get(action.action_type) ?? 0) + val);
+    }
+  }
+  if (byType.has('lead')) return byType.get('lead') ?? 0;
+  if (byType.has('onsite_conversion.lead_grouped')) {
+    return byType.get('onsite_conversion.lead_grouped') ?? 0;
+  }
+  return byType.get('offsite_conversion.fb_pixel_lead') ?? 0;
+}
+
 export class MetaGraphClient {
   private readonly apiVersion: string;
   private readonly env: AppEnv;
@@ -141,37 +184,76 @@ export class MetaGraphClient {
     return `https://graph.facebook.com/${this.apiVersion}${cleanPath}`;
   }
 
+  private isNonRetryableMetaError(status: number, errorCode?: number): boolean {
+    if (status === 400 || status === 401 || status === 403 || status === 404) {
+      return true;
+    }
+    // 190 = invalid/expired OAuth token; 10/200/294 = permission errors
+    if (errorCode !== undefined && [10, 190, 200, 294].includes(errorCode)) {
+      return true;
+    }
+    return false;
+  }
+
+  private async sleepMs(ms: number): Promise<void> {
+    if (ms <= 0) return;
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
   private async requestJson<T>(
     url: string,
     accessToken: string,
     init: RequestInit = {}
   ): Promise<T> {
-    const response = await this.fetchImpl(url, {
-      ...init,
-      signal: init.signal ?? AbortSignal.timeout(15000),
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-        ...(init.headers || {}),
-      },
-    });
+    const method = (init.method || 'GET').toUpperCase();
+    const maxAttempts = method === 'GET' ? 3 : 1;
 
-    const data = (await response.json().catch(() => ({}))) as {
-      error?: { message?: string; code?: number };
-    } & T;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const response = await this.fetchImpl(url, {
+        ...init,
+        signal: init.signal ?? AbortSignal.timeout(15000),
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          ...(init.headers || {}),
+        },
+      });
 
-    if (!response.ok) {
+      const data = (await response.json().catch(() => ({}))) as {
+        error?: { message?: string; code?: number };
+      } & T;
+
+      if (response.ok) {
+        return data;
+      }
+
       const retryHeader = response.headers?.get?.('retry-after');
       const parsedRetry = retryHeader ? Number.parseInt(retryHeader, 10) : Number.NaN;
+      const retryAfterSeconds =
+        Number.isFinite(parsedRetry) && parsedRetry > 0 ? parsedRetry : undefined;
+      const errorCode = data?.error?.code;
+      const isTransient =
+        (response.status === 429 || response.status >= 500) &&
+        !this.isNonRetryableMetaError(response.status, errorCode);
+
+      if (isTransient && attempt < maxAttempts) {
+        const delayMs =
+          this.env.NODE_ENV === 'test'
+            ? 5
+            : Math.min((retryAfterSeconds ?? 0) * 1000 || 400 * 2 ** (attempt - 1), 5000);
+        await this.sleepMs(delayMs);
+        continue;
+      }
+
       throw new MetaGraphError(
         data?.error?.message || `Meta Graph API error (${response.status})`,
         response.status,
-        data?.error?.code,
-        Number.isFinite(parsedRetry) && parsedRetry > 0 ? parsedRetry : undefined
+        errorCode,
+        retryAfterSeconds
       );
     }
 
-    return data;
+    throw new MetaGraphError('Meta Graph API request exhausted retries', 502);
   }
 
   async sendWhatsAppMessage(
@@ -589,11 +671,55 @@ export class MetaGraphClient {
 
   async listUserPages(params: { accessToken: string }): Promise<MetaPageSummary[]> {
     const res = await this.requestJson<{ data?: MetaPageSummary[] }>(
-      this.buildUrl('/me/accounts?fields=id,name,access_token,instagram_business_account{id,username}'),
+      this.buildUrl('/me/accounts?fields=id,name,access_token,tasks,instagram_business_account{id,username}'),
       params.accessToken,
       { method: 'GET' }
     );
     return Array.isArray(res.data) ? res.data : [];
+  }
+
+  async getTokenPermissions(params: {
+    accessToken: string;
+  }): Promise<Array<{ permission: string; status: string }>> {
+    const res = await this.requestJson<{
+      data?: Array<{ permission?: string; status?: string }>;
+    }>(this.buildUrl('/me/permissions'), params.accessToken, { method: 'GET' });
+    return Array.isArray(res.data)
+      ? res.data
+          .filter((p) => typeof p.permission === 'string' && typeof p.status === 'string')
+          .map((p) => ({ permission: p.permission!, status: p.status! }))
+      : [];
+  }
+
+  async getTokenDebugInfo(params: { inputToken: string }): Promise<{
+    isValid: boolean;
+    expiresAt: number | null;
+    scopes: string[];
+  } | null> {
+    const appId = this.env.META_APP_ID;
+    const appSecret = this.env.META_APP_SECRET;
+    if (!appId || !appSecret) return null;
+    const appAccessToken = `${appId}|${appSecret}`;
+    const res = await this.requestJson<{
+      data?: {
+        is_valid?: boolean;
+        expires_at?: number;
+        data_access_expires_at?: number;
+        scopes?: string[];
+      };
+    }>(
+      this.buildUrl(`/debug_token?input_token=${encodeURIComponent(params.inputToken)}`),
+      appAccessToken,
+      { method: 'GET' }
+    );
+    const d = res.data;
+    if (!d) return null;
+    const rawExp = d.expires_at && d.expires_at > 0 ? d.expires_at : d.data_access_expires_at ?? null;
+    return {
+      isValid: Boolean(d.is_valid),
+      expiresAt: rawExp && rawExp > 0 ? rawExp * 1000 : null,
+      scopes: Array.isArray(d.scopes) ? d.scopes : [],
+    };
   }
 
   async subscribePageLeadgen(params: {
@@ -689,6 +815,26 @@ export class MetaGraphClient {
     );
   }
 
+  /** Instagram DM reply to a user who messaged the business (standard 24h messaging window). */
+  async sendInstagramDirectMessage(params: {
+    igAccountId: string;
+    recipientId: string;
+    message: string;
+    pageAccessToken: string;
+  }): Promise<{ recipient_id?: string; message_id?: string }> {
+    return this.requestJson<{ recipient_id?: string; message_id?: string }>(
+      this.buildUrl(`/${params.igAccountId}/messages`),
+      params.pageAccessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          recipient: { id: params.recipientId },
+          message: { text: params.message },
+        }),
+      }
+    );
+  }
+
   async getAdAccounts(params: {
     accessToken: string;
   }): Promise<Array<{ id: string; account_id: string; name?: string; currency?: string; account_status?: number }>> {
@@ -702,41 +848,80 @@ export class MetaGraphClient {
     return Array.isArray(res.data) ? res.data : [];
   }
 
+  private async requestPaginated<T>(
+    initialUrl: string,
+    accessToken: string,
+    maxPages = 10
+  ): Promise<T[]> {
+    const rows: T[] = [];
+    let nextUrl: string | undefined = initialUrl;
+    let page = 0;
+
+    while (nextUrl && page < maxPages) {
+      const res: { data?: T[]; paging?: { next?: string } } = await this.requestJson<{
+        data?: T[];
+        paging?: { next?: string };
+      }>(nextUrl, accessToken, { method: 'GET' });
+      if (Array.isArray(res.data)) {
+        rows.push(...res.data);
+      }
+      nextUrl = typeof res.paging?.next === 'string' && res.paging.next.length > 0
+        ? res.paging.next
+        : undefined;
+      page += 1;
+    }
+
+    return rows;
+  }
+
   async getAdCampaignsWithInsights(params: {
     adAccountId: string;
     accessToken: string;
-  }): Promise<
-    Array<{
-      id: string;
-      name: string;
-      status: string;
-      effective_status?: string;
-      daily_budget?: string;
-      lifetime_budget?: string;
-      insights?: { data?: Array<{ spend?: string; impressions?: string; clicks?: string }> };
-    }>
-  > {
+    datePreset?: string;
+    since?: string;
+    until?: string;
+  }): Promise<MetaAdCampaignSummary[]> {
     const cleanId = params.adAccountId.startsWith('act_')
       ? params.adAccountId
       : `act_${params.adAccountId}`;
-    const res = await this.requestJson<{
-      data?: Array<{
-        id: string;
-        name: string;
-        status: string;
-        effective_status?: string;
-        daily_budget?: string;
-        lifetime_budget?: string;
-        insights?: { data?: Array<{ spend?: string; impressions?: string; clicks?: string }> };
-      }>;
-    }>(
+
+    const insightQualifier =
+      params.since && params.until
+        ? `insights.time_range(${JSON.stringify({ since: params.since, until: params.until })})`
+        : `insights.date_preset(${params.datePreset || 'last_30d'})`;
+
+    return this.requestPaginated<MetaAdCampaignSummary>(
       this.buildUrl(
-        `/${cleanId}/campaigns?fields=id,name,status,effective_status,daily_budget,lifetime_budget,insights.date_preset(last_30d){spend,impressions,clicks}&limit=50`
+        `/${cleanId}/campaigns?fields=id,name,status,effective_status,daily_budget,lifetime_budget,${insightQualifier}{spend,impressions,clicks,actions,date_start,date_stop}&limit=50`
       ),
-      params.accessToken,
-      { method: 'GET' }
+      params.accessToken
     );
-    return Array.isArray(res.data) ? res.data : [];
+  }
+
+  async getAdCampaignInsights(params: {
+    adAccountId: string;
+    accessToken: string;
+    datePreset?: string;
+    since?: string;
+    until?: string;
+  }): Promise<MetaAdInsightRow[]> {
+    const cleanId = params.adAccountId.startsWith('act_')
+      ? params.adAccountId
+      : `act_${params.adAccountId}`;
+    const query = new URLSearchParams({
+      level: 'campaign',
+      fields: 'campaign_id,campaign_name,spend,impressions,clicks,actions,date_start,date_stop',
+      limit: '100',
+    });
+    if (params.since && params.until) {
+      query.set('time_range', JSON.stringify({ since: params.since, until: params.until }));
+    } else {
+      query.set('date_preset', params.datePreset || 'last_30d');
+    }
+    return this.requestPaginated<MetaAdInsightRow>(
+      this.buildUrl(`/${cleanId}/insights?${query.toString()}`),
+      params.accessToken
+    );
   }
 
   async updateAdCampaign(params: {

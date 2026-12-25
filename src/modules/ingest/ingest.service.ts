@@ -118,6 +118,20 @@ export function applyFieldMapping(
   return result;
 }
 
+/** Maps a source-provided WhatsApp opt-in answer to a consent status; undefined = not provided. */
+export function parseExplicitConsent(value: unknown): 'Opted_In' | 'Opted_Out' | undefined {
+  if (typeof value === 'boolean') return value ? 'Opted_In' : 'Opted_Out';
+  if (typeof value !== 'string') return undefined;
+  const v = value.trim().toLowerCase();
+  if (['yes', 'y', 'true', '1', 'agree', 'i agree', 'accept', 'accepted', 'opt in', 'opted_in', 'checked', 'on'].includes(v)) {
+    return 'Opted_In';
+  }
+  if (['no', 'n', 'false', '0', 'decline', 'declined', 'opt out', 'opted_out', 'unchecked', 'off'].includes(v)) {
+    return 'Opted_Out';
+  }
+  return undefined;
+}
+
 export class IngestService {
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
@@ -330,6 +344,8 @@ export class IngestService {
     label?: string | null;
     triggerLeadAutomation?: boolean;
     attribution?: LeadAttributionPayload;
+    /** Explicit WhatsApp opt-in captured by the source (e.g. a lead-form consent question). Defaults to Opted_In (legacy). */
+    consentStatus?: 'Opted_In' | 'Opted_Out';
   }) {
     const prisma = this.getPrisma();
     const normalizedPhone = normalizePhoneE164(params.phone);
@@ -341,10 +357,14 @@ export class IngestService {
       where: { customerId: params.customerId, phone: normalizedPhone, deletedAt: null },
     });
 
+    const resolvedConsent: 'Opted_In' | 'Opted_Out' = params.consentStatus ?? 'Opted_In';
+
     if (contact) {
       contact = await prisma.contact.update({
         where: { id: contact.id },
         data: {
+          // An explicit opt-out is always honoured; an opt-in never overrides an earlier opt-out.
+          ...(resolvedConsent === 'Opted_Out' ? { consentStatus: 'Opted_Out' as const } : {}),
           name: params.name || contact.name,
           ...(params.email ? { email: params.email } : {}),
           ...(params.companyName ? { companyName: params.companyName } : {}),
@@ -363,7 +383,7 @@ export class IngestService {
           channel: 'WhatsApp',
           source: params.source,
           label: params.label ?? null,
-          consentStatus: 'Opted_In',
+          consentStatus: resolvedConsent,
           dateOfBirth: params.dateOfBirth ?? null,
           customerSince: new Date(),
         },
@@ -382,7 +402,7 @@ export class IngestService {
         country: params.country ?? null,
         source: params.source,
         stage: 'New',
-        consentStatus: 'Opted_In',
+        consentStatus: resolvedConsent,
         attribution: params.attribution,
       },
       'merge_preserve'
@@ -500,6 +520,7 @@ export class IngestService {
         leadSourceId: params.leadSourceId ?? null,
         dateOfBirth: parsedDob,
         label: typeof mapped.label === 'string' ? mapped.label : null,
+        consentStatus: parseExplicitConsent(mapped.whatsappOptIn),
         triggerLeadAutomation:
           dto.eventType === 'lead.created' || dto.eventType === 'customer.upsert',
         attribution: {
