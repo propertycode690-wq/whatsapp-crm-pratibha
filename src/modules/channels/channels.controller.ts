@@ -7,6 +7,7 @@ import {
   disconnectTelegramDtoSchema,
   disconnectWhatsAppDtoSchema,
   embeddedSignupWhatsAppDtoSchema,
+  connectExistingWhatsAppDtoSchema,
 } from './channels.dto';
 import type { ChannelsService } from './channels.service';
 
@@ -61,6 +62,17 @@ export class ChannelsController {
       userAgent: req.get('user-agent') ?? undefined,
     });
     sendSuccess(res, channel, 201);
+  };
+
+  connectExistingWhatsApp = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenant(req);
+    const dto = connectExistingWhatsAppDtoSchema.parse(req.body);
+    const result = await this.channelsService.connectExistingWhatsApp(customerId, dto, {
+      userId: req.user!.userId,
+      ipAddress: req.ip,
+      userAgent: req.get('user-agent') ?? undefined,
+    });
+    sendSuccess(res, result);
   };
 
   disconnectWhatsApp = async (req: Request, res: Response): Promise<void> => {

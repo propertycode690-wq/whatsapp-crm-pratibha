@@ -5,7 +5,10 @@ import {
   ConflictError,
   NotFoundError,
 } from '../../common/errors/AppError';
-import { MetaGraphClient } from '../../common/services/metaGraphClient';
+import {
+  MetaGraphClient,
+  type MetaDebugTokenData,
+} from '../../common/services/metaGraphClient';
 import {
   TelegramBotClient,
   TelegramBotError,
@@ -15,6 +18,7 @@ import { deriveTelegramWebhookSecret } from '../../common/utils/telegramWebhook'
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import type {
+  ConnectExistingWhatsAppDto,
   ConnectTelegramDto,
   ConnectWhatsAppDto,
   DisconnectTelegramDto,
@@ -58,6 +62,27 @@ const SAFE_CHANNEL_SELECT = {
 } as const;
 
 const TOKEN_EXPIRY_WARNING_DAYS = 7;
+const EXISTING_ACCOUNT_SELECTION_TTL_MS = 10 * 60 * 1000;
+
+export interface ExistingWhatsAppAccountOption {
+  wabaId: string;
+  wabaName: string | null;
+  phoneNumberId: string;
+  phone: string;
+  verifiedName: string | null;
+}
+
+/** WABAs the user ticked in Meta's dialog. Empty when Meta did not restrict the grant to specific ones. */
+function getGrantedWabaIds(debug: MetaDebugTokenData): string[] {
+  const idsFor = (scope: string) =>
+    debug.granular_scopes?.find((s) => s.scope === scope)?.target_ids ?? [];
+  const management = idsFor('whatsapp_business_management');
+  const messaging = idsFor('whatsapp_business_messaging');
+  if (management.length === 0 || messaging.length === 0) {
+    return [...new Set([...management, ...messaging])];
+  }
+  return [...new Set(management.filter((id) => messaging.includes(id)))];
+}
 
 export function enrichWhatsAppChannelHealth<
   T extends {
@@ -352,7 +377,6 @@ export class ChannelsService {
       this.verifyEmbeddedSignupState(dto.state, customerId, actor.userId);
     }
 
-    const prisma = this.getPrisma();
     const oauthRes = await this.metaClient.exchangeOAuthCode({
       code: dto.code,
       redirectUri: dto.redirectUri,
@@ -396,36 +420,234 @@ export class ChannelsService {
       tokenType = 'system_user';
     }
 
-    const granularWabaId =
-      debug.granular_scopes?.find(
-        (s) =>
-          (s.scope === 'whatsapp_business_management' || s.scope === 'whatsapp_business_messaging') &&
-          Array.isArray(s.target_ids) &&
-          s.target_ids.length > 0
-      )?.target_ids?.[0] ?? undefined;
+    const grantedWabaIds = getGrantedWabaIds(debug);
+    if (!dto.wabaId && grantedWabaIds.length > 1) {
+      throw new BadRequestError(
+        'Meta gave access to several WhatsApp accounts. Use "Existing WhatsApp account" to choose which one to connect.'
+      );
+    }
 
-    const resolvedWabaId = dto.wabaId || granularWabaId;
+    const resolvedWabaId = dto.wabaId || grantedWabaIds[0];
     if (!resolvedWabaId) {
       throw new BadRequestError(
         'Could not determine WhatsApp Business Account ID (wabaId) from Meta Embedded Signup'
       );
     }
 
+    return this.saveMetaLoginConnection(customerId, actor, {
+      accessToken,
+      tokenType,
+      expiresIn,
+      debug,
+      wabaId: resolvedWabaId,
+      phoneNumberId: dto.phoneNumberId,
+      businessPortfolioId: dto.businessPortfolioId,
+      coexistenceOnboarding:
+        dto.onboardingEvent === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING' ||
+        dto.onboardingMode === 'COEXISTENCE',
+      isExistingAccount: false,
+    });
+  }
+
+  /**
+   * Connects a WhatsApp account that is already set up on Meta. Embedded Signup only
+   * onboards new numbers, so this uses the plain permission login instead.
+   */
+  async connectExistingWhatsApp(
+    customerId: string,
+    dto: ConnectExistingWhatsAppDto,
+    actor: ChannelActorContext
+  ) {
+    let accessToken: string;
+    let expiresIn: number | undefined;
+
+    if ('selectionToken' in dto) {
+      accessToken = this.openSelectionToken(dto.selectionToken, customerId, actor.userId);
+    } else {
+      this.verifyEmbeddedSignupState(dto.state, customerId, actor.userId);
+      // Check the token is ours before exchanging it
+      this.assertUsableWhatsAppToken(
+        await this.metaClient.debugToken({ inputToken: dto.accessToken })
+      );
+      const longLived = await this.metaClient.exchangeLongLivedToken({
+        accessToken: dto.accessToken,
+      });
+      accessToken = longLived.access_token;
+      expiresIn = longLived.expires_in;
+    }
+
+    const debug = await this.metaClient.debugToken({ inputToken: accessToken });
+    this.assertUsableWhatsAppToken(debug);
+
+    const wabaIds = getGrantedWabaIds(debug);
+    if (wabaIds.length === 0) {
+      throw new BadRequestError(
+        'Meta did not say which WhatsApp account to use. Connect again, choose "Opt in to current WhatsApp accounts only" and tick one account.'
+      );
+    }
+
+    const accounts = await this.listExistingAccountOptions(wabaIds, accessToken);
+    if (accounts.length === 0) {
+      throw new BadRequestError('No WhatsApp phone number found on the selected account');
+    }
+
+    // With several accounts on one number, Meta may bill any of them for a message
+    for (const account of accounts) {
+      const sharing = accounts.filter((a) => a.phoneNumberId === account.phoneNumberId);
+      if (sharing.length > 1) {
+        throw new BadRequestError(
+          `${account.phone} is linked to more than one of the accounts you ticked (${sharing
+            .map((a) => a.wabaId)
+            .join(', ')}). Connect again and tick only the account that should pay for messages.`
+        );
+      }
+    }
+
+    const chosen =
+      'selectionToken' in dto
+        ? accounts.find(
+            (a) => a.wabaId === dto.wabaId && a.phoneNumberId === dto.phoneNumberId
+          )
+        : accounts.length === 1
+          ? accounts[0]
+          : undefined;
+
+    if (!chosen) {
+      if ('selectionToken' in dto) {
+        throw new BadRequestError('The selected WhatsApp account was not granted by Meta');
+      }
+      return {
+        selectionRequired: true as const,
+        selectionToken: this.createSelectionToken(accessToken, customerId, actor.userId),
+        accounts,
+      };
+    }
+
+    return this.saveMetaLoginConnection(customerId, actor, {
+      accessToken,
+      tokenType: debug.type?.toUpperCase() === 'SYSTEM_USER' ? 'system_user' : 'long_lived',
+      expiresIn,
+      debug,
+      wabaId: chosen.wabaId,
+      phoneNumberId: chosen.phoneNumberId,
+      coexistenceOnboarding: false,
+      isExistingAccount: true,
+    });
+  }
+
+  private assertUsableWhatsAppToken(debug: MetaDebugTokenData): void {
+    if (debug.is_valid !== true) {
+      throw new BadRequestError('Meta access token is invalid; please connect again');
+    }
+    if (!this.env.META_APP_ID || debug.app_id !== this.env.META_APP_ID) {
+      throw new BadRequestError('Meta access token does not belong to the configured Meta App');
+    }
+    const missing = ['whatsapp_business_management', 'whatsapp_business_messaging'].filter(
+      (scope) => !debug.scopes?.includes(scope)
+    );
+    if (missing.length > 0) {
+      throw new BadRequestError(
+        `Meta login did not grant the required WhatsApp permissions: ${missing.join(', ')}`
+      );
+    }
+  }
+
+  private async listExistingAccountOptions(
+    wabaIds: string[],
+    accessToken: string
+  ): Promise<ExistingWhatsAppAccountOption[]> {
+    const perWaba = await Promise.all(
+      wabaIds.map(async (wabaId) => {
+        const [phones, details] = await Promise.all([
+          this.metaClient.getWabaPhoneNumbers({ wabaId, accessToken }),
+          this.metaClient.getWabaDetails({ wabaId, accessToken }).catch(() => null),
+        ]);
+        return phones.map((phone) => ({
+          wabaId,
+          wabaName: details?.name ?? null,
+          phoneNumberId: phone.id,
+          phone: phone.display_phone_number ?? phone.id,
+          verifiedName: phone.verified_name ?? null,
+        }));
+      })
+    );
+    return perWaba.flat();
+  }
+
+  private createSelectionToken(accessToken: string, customerId: string, userId: string): string {
+    return encryptSecret(
+      JSON.stringify({
+        purpose: 'whatsapp-account-selection',
+        accessToken,
+        customerId,
+        userId,
+        exp: Date.now() + EXISTING_ACCOUNT_SELECTION_TTL_MS,
+      }),
+      this.env
+    );
+  }
+
+  private openSelectionToken(token: string, customerId: string, userId: string): string {
+    let parsed: {
+      purpose?: string;
+      accessToken?: string;
+      customerId?: string;
+      userId?: string;
+      exp?: number;
+    };
+    try {
+      parsed = JSON.parse(decryptSecret(token, this.env));
+    } catch {
+      throw new BadRequestError('Invalid WhatsApp account selection; please connect again');
+    }
+    if (
+      parsed.purpose !== 'whatsapp-account-selection' ||
+      !parsed.accessToken ||
+      parsed.customerId !== customerId ||
+      parsed.userId !== userId
+    ) {
+      throw new BadRequestError('WhatsApp account selection does not match the current session');
+    }
+    if (!parsed.exp || parsed.exp < Date.now()) {
+      throw new BadRequestError('WhatsApp account selection expired; please connect again');
+    }
+    return parsed.accessToken;
+  }
+
+  private async saveMetaLoginConnection(
+    customerId: string,
+    actor: ChannelActorContext,
+    params: {
+      accessToken: string;
+      tokenType: string;
+      expiresIn?: number;
+      debug: MetaDebugTokenData;
+      wabaId: string;
+      phoneNumberId?: string;
+      businessPortfolioId?: string;
+      coexistenceOnboarding: boolean;
+      isExistingAccount: boolean;
+    }
+  ) {
+    const prisma = this.getPrisma();
+    const { accessToken, tokenType, expiresIn, debug, isExistingAccount } = params;
+    const resolvedWabaId = params.wabaId;
+
     const phoneNumbers = await this.metaClient.getWabaPhoneNumbers({
       wabaId: resolvedWabaId,
       accessToken,
     });
     const matchedPhone =
-      (dto.phoneNumberId
-        ? phoneNumbers.find((p) => p.id === dto.phoneNumberId)
+      (params.phoneNumberId
+        ? phoneNumbers.find((p) => p.id === params.phoneNumberId)
         : phoneNumbers[0]) || phoneNumbers[0];
 
-    const resolvedPhoneNumberId = dto.phoneNumberId || matchedPhone?.id;
+    const resolvedPhoneNumberId = params.phoneNumberId || matchedPhone?.id;
     if (!resolvedPhoneNumberId) {
       throw new BadRequestError('No WhatsApp phone number found on the selected WABA');
     }
 
-    let resolvedBusinessPortfolioId = dto.businessPortfolioId ?? null;
+    let resolvedBusinessPortfolioId = params.businessPortfolioId ?? null;
     if (!resolvedBusinessPortfolioId && typeof this.metaClient.getWabaDetails === 'function') {
       const wabaDetails = await this.metaClient
         .getWabaDetails({ wabaId: resolvedWabaId, accessToken })
@@ -436,8 +658,7 @@ export class ChannelsService {
     }
 
     const isCoexistence =
-      dto.onboardingEvent === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING' ||
-      dto.onboardingMode === 'COEXISTENCE' ||
+      params.coexistenceOnboarding ||
       matchedPhone?.is_on_biz_app === true ||
       matchedPhone?.platform_type === 'CLOUD_API_COEXISTENCE';
 
@@ -446,7 +667,8 @@ export class ChannelsService {
       accessToken,
     });
 
-    if (isCoexistence && this.env.NODE_ENV !== 'test') {
+    // Meta allows the app-data sync only while a number is being onboarded
+    if (isCoexistence && !isExistingAccount && this.env.NODE_ENV !== 'test') {
       await Promise.allSettled([
         this.metaClient.requestCoexistenceSync({
           phoneNumberId: resolvedPhoneNumberId,
@@ -513,8 +735,12 @@ export class ChannelsService {
         onboardingMode: isCoexistence ? ('COEXISTENCE' as const) : ('CLOUD_API' as const),
         isOnBizApp: isCoexistence,
         coexistenceStatus: isCoexistence ? 'active' : null,
-        contactsSyncStatus: isCoexistence ? 'pending' : null,
-        historySyncStatus: isCoexistence ? 'pending' : null,
+        ...(isExistingAccount
+          ? {}
+          : {
+              contactsSyncStatus: isCoexistence ? 'pending' : null,
+              historySyncStatus: isCoexistence ? 'pending' : null,
+            }),
         lastErrorCode: null,
         lastErrorMessage: null,
         qualityRating: matchedPhone?.quality_rating ?? 'UNKNOWN',
@@ -541,7 +767,9 @@ export class ChannelsService {
         data: {
           customerId,
           actorUserId: actor.userId,
-          action: 'CHANNEL_WHATSAPP_EMBEDDED_SIGNUP',
+          action: isExistingAccount
+            ? 'CHANNEL_WHATSAPP_CONNECT_EXISTING'
+            : 'CHANNEL_WHATSAPP_EMBEDDED_SIGNUP',
           resourceType: 'ChannelAccount',
           resourceId: channel.id,
           ipAddress: actor.ipAddress?.slice(0, 64),

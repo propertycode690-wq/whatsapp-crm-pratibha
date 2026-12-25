@@ -1,11 +1,29 @@
-import type { Prisma, PrismaClient, TemplateCategory, TemplateStatus } from '@prisma/client';
+import {
+  Prisma,
+  type PrismaClient,
+  type TemplateCategory,
+  type TemplateStatus,
+  type WhatsAppTemplate,
+} from '@prisma/client';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../common/errors/AppError';
-import { MetaGraphClient, type MetaTemplateSummary } from '../../common/services/metaGraphClient';
+import {
+  MetaGraphClient,
+  MetaGraphError,
+  type MetaTemplateSummary,
+} from '../../common/services/metaGraphClient';
 import { decryptSecret } from '../../common/utils/crypto';
 import { buildPaginationMeta } from '../../common/utils/pagination';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
+import {
+  assertRemoteTemplateEditable,
+  buildMetaTemplateComponents,
+  extractBodySamples,
+  hasTemplateContentChanged,
+  normalizeTemplateLanguage,
+  type TemplateContent,
+} from './templateMeta';
 import type {
   CreateTemplateDto,
   ListTemplatesQuery,
@@ -16,6 +34,13 @@ export interface TemplateActorContext {
   userId: string;
   role: ActiveRole;
   tenantCustomerId: string | null;
+}
+
+type MetaCategory = 'MARKETING' | 'UTILITY' | 'AUTHENTICATION';
+
+function toMetaBadRequest(err: unknown): unknown {
+  if (!(err instanceof MetaGraphError)) return err;
+  return new BadRequestError(`Meta: ${err.userMessage || err.message}`);
 }
 
 export function mapMetaTemplateStatus(metaStatus: string | undefined): TemplateStatus {
@@ -60,7 +85,7 @@ export async function upsertMetaTemplatesForCustomer(
         name: remote.name,
         language: remote.language,
       },
-      select: { id: true },
+      select: { id: true, deletedAt: true },
     });
 
     if (!existing && remote.id) {
@@ -69,9 +94,16 @@ export async function upsertMetaTemplatesForCustomer(
           customerId,
           metaTemplateId: remote.id,
         },
-        select: { id: true },
+        select: { id: true, deletedAt: true },
       });
     }
+
+    // Meta keeps listing a template for a while after deletion; do not bring it back
+    const remoteStatus = (remote.status || '').toUpperCase();
+    const isRemoteDeleted = remoteStatus === 'PENDING_DELETION' || remoteStatus === 'DELETED';
+    if (isRemoteDeleted && (!existing || existing.deletedAt)) continue;
+
+    const samples = extractBodySamples(remote);
 
     if (existing) {
       await prisma.whatsAppTemplate.update({
@@ -84,6 +116,7 @@ export async function upsertMetaTemplatesForCustomer(
           body: bodyText,
           footer: footerComp?.text ?? null,
           ...(buttonsJson !== undefined ? { buttons: buttonsJson } : {}),
+          ...(samples ? { variables: samples } : {}),
           rejectionReason,
           deletedAt: null,
         },
@@ -103,6 +136,7 @@ export async function upsertMetaTemplatesForCustomer(
           body: bodyText,
           footer: footerComp?.text ?? null,
           ...(buttonsJson !== undefined ? { buttons: buttonsJson } : {}),
+          ...(samples ? { variables: samples } : {}),
           rejectionReason,
         },
       });
@@ -210,9 +244,14 @@ export class TemplatesService {
     const customerId = this.resolveCustomerId(dto.customerId, actor);
 
     const existing = await prisma.whatsAppTemplate.findFirst({
-      where: { customerId, name: dto.name, language: dto.language, deletedAt: null },
-      select: { id: true },
+      where: { customerId, name: dto.name, language: dto.language },
+      select: { id: true, deletedAt: true },
     });
+    if (existing?.deletedAt) {
+      throw new ConflictError(
+        'A deleted template already used this name and language. Please choose a new name.'
+      );
+    }
     if (existing) {
       throw new ConflictError('A template with this name and language already exists');
     }
@@ -251,22 +290,99 @@ export class TemplatesService {
     return tpl;
   }
 
+  /** Connected WhatsApp credentials for a workspace, or null when WhatsApp is not connected. */
+  private async resolveMetaCredentials(
+    customerId: string
+  ): Promise<{ wabaId: string; accessToken: string } | null> {
+    const channel = await this.getPrisma().channelAccount.findFirst({
+      where: { customerId, channelType: 'WhatsApp', status: 'connected' },
+    });
+    if (!channel?.wabaId || !channel.accessTokenEncrypted) return null;
+    try {
+      const accessToken = decryptSecret(channel.accessTokenEncrypted, this.env);
+      return accessToken ? { wabaId: channel.wabaId, accessToken } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async requireMetaCredentials(customerId: string) {
+    const creds = await this.resolveMetaCredentials(customerId);
+    if (!creds) {
+      throw new BadRequestError(
+        'WhatsApp is not connected for this workspace. Connect it from Integrations first.'
+      );
+    }
+    return creds;
+  }
+
+  /** Sends new content for a template that already exists on Meta and returns its new status. */
+  private async pushEditToMeta(
+    customerId: string,
+    metaTemplateId: string,
+    content: TemplateContent
+  ): Promise<TemplateStatus> {
+    const components = buildMetaTemplateComponents(content);
+    const { accessToken } = await this.requireMetaCredentials(customerId);
+    try {
+      const remote = await this.metaClient.getWhatsAppTemplate({
+        templateId: metaTemplateId,
+        accessToken,
+      });
+      assertRemoteTemplateEditable(remote, content.category);
+
+      const category = content.category.toUpperCase() as MetaCategory;
+      await this.metaClient.editWhatsAppTemplate({
+        templateId: metaTemplateId,
+        accessToken,
+        ...(remote.category?.toUpperCase() !== category ? { category } : {}),
+        components,
+      });
+    } catch (err) {
+      throw toMetaBadRequest(err);
+    }
+
+    // The edit is live on Meta now, so a failed status read must not fail the request
+    const after = await this.metaClient
+      .getWhatsAppTemplate({ templateId: metaTemplateId, accessToken })
+      .catch(() => null);
+    return after ? mapMetaTemplateStatus(after.status) : 'Pending';
+  }
+
   async update(id: string, dto: UpdateTemplateDto, actor: TemplateActorContext) {
     const prisma = this.getPrisma();
-    await this.findScopedTemplate(id, actor);
+    const tpl = await this.findScopedTemplate(id, actor);
+
+    let nextStatus: TemplateStatus | undefined;
+    if (tpl.metaTemplateId) {
+      const next: TemplateContent = {
+        category: dto.category ?? tpl.category,
+        header: dto.header !== undefined ? dto.header : tpl.header,
+        body: dto.body ?? tpl.body,
+        footer: dto.footer !== undefined ? dto.footer : tpl.footer,
+        variables: dto.variables ?? tpl.variables,
+        buttons: dto.buttons ?? tpl.buttons,
+      };
+      if (hasTemplateContentChanged(tpl, next)) {
+        nextStatus = await this.pushEditToMeta(tpl.customerId, tpl.metaTemplateId, next);
+      }
+    }
 
     return prisma.whatsAppTemplate.update({
       where: { id },
       data: {
         ...(dto.title !== undefined ? { title: dto.title } : {}),
         ...(dto.category !== undefined ? { category: dto.category } : {}),
-        ...(dto.header !== undefined ? { header: dto.header as Prisma.InputJsonValue } : {}),
+        ...(dto.header !== undefined
+          ? { header: dto.header === null ? Prisma.DbNull : (dto.header as Prisma.InputJsonValue) }
+          : {}),
         ...(dto.body !== undefined ? { body: dto.body } : {}),
         ...(dto.footer !== undefined ? { footer: dto.footer } : {}),
         ...(dto.variables !== undefined
           ? { variables: dto.variables as Prisma.InputJsonValue }
           : {}),
         ...(dto.buttons !== undefined ? { buttons: dto.buttons as Prisma.InputJsonValue } : {}),
+        ...(nextStatus ? { status: nextStatus, rejectionReason: null } : {}),
       },
     });
   }
@@ -278,54 +394,49 @@ export class TemplatesService {
       throw new BadRequestError('Template is already approved');
     }
 
-    let metaTemplateId = tpl.metaTemplateId;
-    let nextStatus: TemplateStatus = 'Pending';
-
-    if (typeof (prisma as unknown as { channelAccount?: unknown }).channelAccount === 'object') {
-      const channel = await prisma.channelAccount.findFirst({
-        where: { customerId: tpl.customerId, channelType: 'WhatsApp', status: 'connected' },
-      });
-
-      if (channel?.wabaId && channel.accessTokenEncrypted) {
-        let accessToken: string | null = null;
-        try {
-          accessToken = decryptSecret(channel.accessTokenEncrypted, this.env);
-        } catch {
-          accessToken = null;
-        }
-
-        if (accessToken) {
-          const components: unknown[] = [];
-          if (tpl.header && typeof tpl.header === 'object') {
-            components.push({ type: 'HEADER', ...(tpl.header as Record<string, unknown>) });
-          }
-          components.push({ type: 'BODY', text: tpl.body });
-          if (tpl.footer) {
-            components.push({ type: 'FOOTER', text: tpl.footer });
-          }
-          if (Array.isArray(tpl.buttons) && tpl.buttons.length > 0) {
-            components.push({ type: 'BUTTONS', buttons: tpl.buttons });
-          }
-
-          const metaRes = await this.metaClient.submitWhatsAppTemplate({
-            wabaId: channel.wabaId,
-            accessToken,
-            name: tpl.name,
-            category: tpl.category.toUpperCase() as 'MARKETING' | 'UTILITY' | 'AUTHENTICATION',
-            language: tpl.language,
-            components,
-          });
-          metaTemplateId = metaRes.externalTemplateId;
-          nextStatus = mapMetaTemplateStatus(metaRes.status);
-        }
+    if (tpl.metaTemplateId) {
+      if (tpl.status === 'Pending') {
+        throw new BadRequestError('Template is already under review by Meta');
       }
+      const status = await this.pushEditToMeta(tpl.customerId, tpl.metaTemplateId, tpl);
+      return prisma.whatsAppTemplate.update({
+        where: { id },
+        data: { status, rejectionReason: null },
+      });
     }
 
-    return prisma.whatsAppTemplate.update({
-      where: { id },
+    return this.createOnMeta(tpl);
+  }
+
+  private async createOnMeta(tpl: WhatsAppTemplate) {
+    if (tpl.category === 'Authentication') {
+      throw new BadRequestError(
+        'Meta uses fixed text for authentication (OTP) templates. Create them in WhatsApp Manager, then sync.'
+      );
+    }
+    const components = buildMetaTemplateComponents(tpl);
+    const creds = await this.requireMetaCredentials(tpl.customerId);
+    const language = normalizeTemplateLanguage(tpl.language);
+
+    let metaRes: { externalTemplateId: string; status: string };
+    try {
+      metaRes = await this.metaClient.submitWhatsAppTemplate({
+        ...creds,
+        name: tpl.name,
+        category: tpl.category.toUpperCase() as MetaCategory,
+        language,
+        components,
+      });
+    } catch (err) {
+      throw toMetaBadRequest(err);
+    }
+
+    return this.getPrisma().whatsAppTemplate.update({
+      where: { id: tpl.id },
       data: {
-        status: nextStatus,
-        metaTemplateId,
+        status: mapMetaTemplateStatus(metaRes.status),
+        metaTemplateId: metaRes.externalTemplateId,
+        language,
         rejectionReason: null,
       },
     });
@@ -376,10 +487,42 @@ export class TemplatesService {
 
   async softDelete(id: string, actor: TemplateActorContext) {
     const prisma = this.getPrisma();
-    await this.findScopedTemplate(id, actor);
+    const tpl = await this.findScopedTemplate(id, actor);
+
+    // Without a connection only the local copy can go; this keeps old templates removable
+    const creds = tpl.metaTemplateId ? await this.resolveMetaCredentials(tpl.customerId) : null;
+    if (tpl.metaTemplateId && creds) {
+      try {
+        await this.metaClient.deleteWhatsAppTemplate({
+          ...creds,
+          templateId: tpl.metaTemplateId,
+          name: tpl.name,
+        });
+      } catch (err) {
+        if (!(await this.isGoneFromMeta(err, tpl.metaTemplateId, creds.accessToken))) {
+          throw toMetaBadRequest(err);
+        }
+      }
+    }
+
     await prisma.whatsAppTemplate.update({
       where: { id },
       data: { deletedAt: new Date() },
     });
+  }
+
+  /** Error 100 also covers "not found": treat it as gone only if reading the template fails the same way. */
+  private async isGoneFromMeta(
+    err: unknown,
+    templateId: string,
+    accessToken: string
+  ): Promise<boolean> {
+    if (!(err instanceof MetaGraphError) || err.metaCode !== 100) return false;
+    try {
+      await this.metaClient.getWhatsAppTemplate({ templateId, accessToken });
+      return false;
+    } catch (readErr) {
+      return readErr instanceof MetaGraphError && readErr.metaCode === 100;
+    }
   }
 }

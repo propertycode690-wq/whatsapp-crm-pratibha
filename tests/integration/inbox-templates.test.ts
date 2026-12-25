@@ -229,10 +229,16 @@ describe('Inbox (Conversations & Messages) & Templates Integration', () => {
 
   beforeEach(() => {
     mockStore = createMockPrisma();
+    const metaClient = new MetaGraphClient(testEnv);
+    vi.spyOn(metaClient, 'submitWhatsAppTemplate').mockResolvedValue({
+      externalTemplateId: 'meta-created-1',
+      status: 'PENDING',
+    });
+    vi.spyOn(metaClient, 'deleteWhatsAppTemplate').mockResolvedValue();
     app = createApp({
       env: testEnv,
       conversationsService: new ConversationsService(() => mockStore.prisma),
-      templatesService: new TemplatesService(() => mockStore.prisma),
+      templatesService: new TemplatesService(() => mockStore.prisma, testEnv, metaClient),
     });
 
     adminToken = signAccessToken(

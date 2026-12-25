@@ -62,6 +62,12 @@ export function createChannelsRouter(options: CreateChannelsRouterOptions = {}):
     asyncHandler(controller.embeddedSignupWhatsApp)
   );
   router.post(
+    '/whatsapp/connect-existing',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    channelConnectLimiter,
+    asyncHandler(controller.connectExistingWhatsApp)
+  );
+  router.post(
     '/whatsapp/disconnect',
     requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
     channelConnectLimiter,

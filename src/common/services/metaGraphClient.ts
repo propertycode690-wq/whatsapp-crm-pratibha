@@ -34,6 +34,7 @@ export interface MetaTemplateSummary {
     format?: string;
     text?: string;
     buttons?: unknown[];
+    example?: { body_text?: unknown[][] };
   }>;
 }
 
@@ -42,7 +43,9 @@ export class MetaGraphError extends Error {
     message: string,
     public readonly statusCode: number,
     public readonly metaCode?: number,
-    public readonly retryAfterSec?: number
+    public readonly retryAfterSec?: number,
+    /** Meta's end-user explanation (error_user_msg), when it gives one */
+    public readonly userMessage?: string
   ) {
     super(message);
     this.name = 'MetaGraphError';
@@ -220,7 +223,7 @@ export class MetaGraphClient {
       });
 
       const data = (await response.json().catch(() => ({}))) as {
-        error?: { message?: string; code?: number };
+        error?: { message?: string; code?: number; error_user_msg?: string };
       } & T;
 
       if (response.ok) {
@@ -249,7 +252,8 @@ export class MetaGraphClient {
         data?.error?.message || `Meta Graph API error (${response.status})`,
         response.status,
         errorCode,
-        retryAfterSeconds
+        retryAfterSeconds,
+        data?.error?.error_user_msg
       );
     }
 
@@ -365,6 +369,60 @@ export class MetaGraphClient {
       externalTemplateId: res.id,
       status: res.status || 'PENDING',
     };
+  }
+
+  async getWhatsAppTemplate(params: {
+    templateId: string;
+    accessToken: string;
+  }): Promise<MetaTemplateSummary> {
+    return this.requestJson<MetaTemplateSummary>(
+      this.buildUrl(
+        `/${encodeURIComponent(params.templateId)}?fields=id,name,language,status,category,components,rejected_reason`
+      ),
+      params.accessToken,
+      { method: 'GET' }
+    );
+  }
+
+  /** Meta replaces every component on edit, so `components` must be the complete set. */
+  async editWhatsAppTemplate(params: {
+    templateId: string;
+    accessToken: string;
+    category?: 'MARKETING' | 'UTILITY' | 'AUTHENTICATION';
+    components: unknown[];
+  }): Promise<void> {
+    const res = await this.requestJson<{ success?: boolean }>(
+      this.buildUrl(`/${encodeURIComponent(params.templateId)}`),
+      params.accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(params.category ? { category: params.category } : {}),
+          components: params.components,
+        }),
+      }
+    );
+    if (res.success === false) {
+      throw new MetaGraphError('Meta did not accept the template edit', 502);
+    }
+  }
+
+  /** hsm_id limits the delete to one language; name alone would delete every language. */
+  async deleteWhatsAppTemplate(params: {
+    wabaId: string;
+    accessToken: string;
+    templateId: string;
+    name: string;
+  }): Promise<void> {
+    const query = new URLSearchParams({ hsm_id: params.templateId, name: params.name });
+    const res = await this.requestJson<{ success?: boolean }>(
+      this.buildUrl(`/${params.wabaId}/message_templates?${query.toString()}`),
+      params.accessToken,
+      { method: 'DELETE' }
+    );
+    if (res.success === false) {
+      throw new MetaGraphError('Meta did not delete the template', 502);
+    }
   }
 
   async listWhatsAppTemplates(params: {

@@ -27,6 +27,25 @@ export const embeddedSignupWhatsAppDtoSchema = z
   })
   .strict();
 
+/** Step 1: token from Meta login. Step 2: the account picked from the list step 1 returned. */
+export const connectExistingWhatsAppDtoSchema = z.union([
+  z
+    .object({
+      accessToken: z.string().trim().min(10).max(4096),
+      state: z.string().trim().min(16).max(512),
+    })
+    .strict(),
+  z
+    .object({
+      selectionToken: z.string().trim().min(16).max(16384),
+      wabaId: z.string().trim().min(4).max(64),
+      phoneNumberId: z.string().trim().min(4).max(64),
+    })
+    .strict(),
+]);
+
+export type ConnectExistingWhatsAppDto = z.infer<typeof connectExistingWhatsAppDtoSchema>;
+
 export const disconnectWhatsAppDtoSchema = z
   .object({
     channelAccountId: z.string().uuid().optional(),
