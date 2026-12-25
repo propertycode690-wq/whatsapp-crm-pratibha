@@ -38,6 +38,14 @@ export function createChannelsRouter(options: CreateChannelsRouterOptions = {}):
     env,
   });
 
+  // Meta allows only 10 registrations per number in 72 hours, and codes can be guessed
+  const numberActivationLimiter = createRateLimiter({
+    name: 'whatsapp-number-activation',
+    windowMs: 15 * 60_000,
+    max: 10,
+    env,
+  });
+
   const router = Router();
   router.use(authenticate, enforceTenantScope());
 
@@ -66,6 +74,29 @@ export function createChannelsRouter(options: CreateChannelsRouterOptions = {}):
     requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
     channelConnectLimiter,
     asyncHandler(controller.connectExistingWhatsApp)
+  );
+  router.get(
+    '/whatsapp/number',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    asyncHandler(controller.getWhatsAppNumberStatus)
+  );
+  router.post(
+    '/whatsapp/number/request-code',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    numberActivationLimiter,
+    asyncHandler(controller.requestWhatsAppNumberCode)
+  );
+  router.post(
+    '/whatsapp/number/verify-code',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    numberActivationLimiter,
+    asyncHandler(controller.verifyWhatsAppNumberCode)
+  );
+  router.post(
+    '/whatsapp/number/activate',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    numberActivationLimiter,
+    asyncHandler(controller.activateWhatsAppNumber)
   );
   router.post(
     '/whatsapp/disconnect',

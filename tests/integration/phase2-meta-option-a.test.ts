@@ -272,6 +272,9 @@ describe('Phase 2 Meta Option A: WhatsApp Embedded Signup & FB/IG Lead Ads', () 
 
     await dispatch.dispatchQueuedMessage('msg-1');
 
+    expect(failingMeta.sendWhatsAppMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ messagingAccountId: 'waba-expired' })
+    );
     expect(mockDb.channelAccounts[0].status).toBe('disconnected');
     expect(mockDb.notifications).toHaveLength(1);
     expect(mockDb.notifications[0].targetRole).toBe('CUSTOMER_ADMIN');
@@ -280,6 +283,12 @@ describe('Phase 2 Meta Option A: WhatsApp Embedded Signup & FB/IG Lead Ads', () 
   it('discovers Meta Pages + IG Business accounts, connects Page, subscribes leadgen, and hides secrets', async () => {
     const fetchMock: typeof fetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.includes('grant_type=fb_exchange_token')) {
+        return new Response(
+          JSON.stringify({ access_token: 'EAAG_long_lived_user_token', expires_in: 5184000 }),
+          { status: 200 }
+        );
+      }
       if (url.includes('/me/accounts')) {
         return new Response(
           JSON.stringify({
@@ -317,6 +326,7 @@ describe('Phase 2 Meta Option A: WhatsApp Embedded Signup & FB/IG Lead Ads', () 
       .send({ accessToken: 'EAAG_user_token_12345' });
 
     expect(pagesRes.status).toBe(200);
+    expect(pagesRes.body.data.userAccessToken).toBe('EAAG_long_lived_user_token');
     expect(pagesRes.body.data.pages).toHaveLength(1);
     expect(pagesRes.body.data.pages[0].instagramBusinessAccount.username).toBe('apex_ig');
 

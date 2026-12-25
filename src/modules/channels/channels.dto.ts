@@ -46,6 +46,24 @@ export const connectExistingWhatsAppDtoSchema = z.union([
 
 export type ConnectExistingWhatsAppDto = z.infer<typeof connectExistingWhatsAppDtoSchema>;
 
+export const requestNumberCodeDtoSchema = z
+  .object({ method: z.enum(['SMS', 'VOICE']).default('SMS') })
+  .strict();
+
+export const verifyNumberCodeDtoSchema = z
+  .object({
+    code: z
+      .string()
+      .trim()
+      .transform((v) => v.replace(/[\s-]/g, ''))
+      .pipe(z.string().regex(/^\d{6}$/, 'Enter the 6-digit code')),
+  })
+  .strict();
+
+export const activateNumberDtoSchema = z
+  .object({ pin: z.string().trim().regex(/^\d{6}$/, 'The PIN must be 6 digits') })
+  .strict();
+
 export const disconnectWhatsAppDtoSchema = z
   .object({
     channelAccountId: z.string().uuid().optional(),
