@@ -7,6 +7,7 @@ import {
 } from '../../common/errors/AppError';
 import {
   MetaGraphClient,
+  MetaGraphError,
   type MetaDebugTokenData,
 } from '../../common/services/metaGraphClient';
 import {
@@ -82,6 +83,22 @@ function getGrantedWabaIds(debug: MetaDebugTokenData): string[] {
     return [...new Set([...management, ...messaging])];
   }
   return [...new Set(management.filter((id) => messaging.includes(id)))];
+}
+
+const NUMBER_ACTIVATION_ERRORS: Record<number, string> = {
+  131031: 'Wrong PIN. This number already has a two-step verification PIN; enter that one.',
+  133005: 'Wrong PIN. This number already has a two-step verification PIN; enter that one.',
+  133006: 'Meta needs this number verified again. Request a new code first.',
+  133008: 'Too many wrong PIN attempts. Meta has locked this number for a while; try again later.',
+  133009: 'The PIN was entered too quickly. Wait a few minutes and try again.',
+  133015: 'This number was deleted recently. Wait 5 minutes and try again.',
+  133016: 'Too many activation attempts. Meta blocks this number for 72 hours after 10 attempts.',
+};
+
+function toNumberActivationError(err: unknown): unknown {
+  if (!(err instanceof MetaGraphError)) return err;
+  const known = err.metaCode ? NUMBER_ACTIVATION_ERRORS[err.metaCode] : undefined;
+  return new BadRequestError(known ?? `Meta: ${err.userMessage || err.message}`);
 }
 
 export function enrichWhatsAppChannelHealth<
@@ -793,6 +810,98 @@ export class ChannelsService {
     }
 
     return savedChannel;
+  }
+
+  private async getConnectedNumber(customerId: string) {
+    const channel = await this.getPrisma().channelAccount.findFirst({
+      where: { customerId, channelType: 'WhatsApp', status: 'connected' },
+      orderBy: { updatedAt: 'desc' },
+      select: { id: true, phoneNumberId: true, accessTokenEncrypted: true },
+    });
+    const accessToken = channel?.accessTokenEncrypted
+      ? decryptSecret(channel.accessTokenEncrypted, this.env)
+      : null;
+    if (!channel?.phoneNumberId || !accessToken) {
+      throw new BadRequestError('WhatsApp is not connected for this workspace. Connect it first.');
+    }
+    return { channelId: channel.id, phoneNumberId: channel.phoneNumberId, accessToken };
+  }
+
+  /** Being connected only means we have permission; Meta must also have the number registered. */
+  private async readNumberStatus(params: { phoneNumberId: string; accessToken: string }) {
+    const number = await this.metaClient.getPhoneNumberRegistration(params);
+    const status = (number.status ?? 'UNKNOWN').toUpperCase();
+    const isOnBizApp = Boolean(number.is_on_biz_app);
+    return {
+      phone: number.display_phone_number ?? null,
+      status,
+      codeVerified: number.code_verification_status === 'VERIFIED',
+      // Numbers shared with the WhatsApp Business app are registered by the app itself
+      needsActivation: !isOnBizApp && ['DISCONNECTED', 'PENDING'].includes(status),
+    };
+  }
+
+  async getWhatsAppNumberStatus(customerId: string) {
+    const number = await this.getConnectedNumber(customerId);
+    try {
+      return await this.readNumberStatus(number);
+    } catch (err) {
+      throw toNumberActivationError(err);
+    }
+  }
+
+  private async requireInactiveNumber(customerId: string) {
+    const number = await this.getConnectedNumber(customerId);
+    const status = await this.readNumberStatus(number);
+    if (!status.needsActivation) {
+      throw new BadRequestError('This number does not need activation.');
+    }
+    return number;
+  }
+
+  async requestWhatsAppNumberCode(customerId: string, method: 'SMS' | 'VOICE') {
+    try {
+      const number = await this.requireInactiveNumber(customerId);
+      await this.metaClient.requestPhoneNumberCode({ ...number, method });
+      return { alreadyVerified: false };
+    } catch (err) {
+      if (err instanceof MetaGraphError && err.metaCode === 136024) {
+        return { alreadyVerified: true };
+      }
+      throw toNumberActivationError(err);
+    }
+  }
+
+  async verifyWhatsAppNumberCode(customerId: string, code: string) {
+    try {
+      const number = await this.requireInactiveNumber(customerId);
+      await this.metaClient.verifyPhoneNumberCode({ ...number, code });
+      return { verified: true };
+    } catch (err) {
+      throw toNumberActivationError(err);
+    }
+  }
+
+  /** Registers the number for Cloud API messaging. The PIN goes to Meta only and is never stored. */
+  async activateWhatsAppNumber(customerId: string, pin: string, actor: ChannelActorContext) {
+    try {
+      const number = await this.requireInactiveNumber(customerId);
+      await this.metaClient.registerPhoneNumber({ ...number, pin });
+      await this.getPrisma().auditLog.create({
+        data: {
+          customerId,
+          actorUserId: actor.userId,
+          action: 'CHANNEL_WHATSAPP_NUMBER_ACTIVATE',
+          resourceType: 'ChannelAccount',
+          resourceId: number.channelId,
+          ipAddress: actor.ipAddress?.slice(0, 64),
+          userAgent: actor.userAgent?.slice(0, 255),
+        },
+      });
+      return { activated: true };
+    } catch (err) {
+      throw toNumberActivationError(err);
+    }
   }
 
   async disconnectWhatsApp(

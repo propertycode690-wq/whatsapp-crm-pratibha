@@ -8,6 +8,9 @@ import {
   disconnectWhatsAppDtoSchema,
   embeddedSignupWhatsAppDtoSchema,
   connectExistingWhatsAppDtoSchema,
+  requestNumberCodeDtoSchema,
+  verifyNumberCodeDtoSchema,
+  activateNumberDtoSchema,
 } from './channels.dto';
 import type { ChannelsService } from './channels.service';
 
@@ -73,6 +76,33 @@ export class ChannelsController {
       userAgent: req.get('user-agent') ?? undefined,
     });
     sendSuccess(res, result);
+  };
+
+  getWhatsAppNumberStatus = async (req: Request, res: Response): Promise<void> => {
+    sendSuccess(res, await this.channelsService.getWhatsAppNumberStatus(requireTenant(req)));
+  };
+
+  requestWhatsAppNumberCode = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenant(req);
+    const { method } = requestNumberCodeDtoSchema.parse(req.body ?? {});
+    sendSuccess(res, await this.channelsService.requestWhatsAppNumberCode(customerId, method));
+  };
+
+  verifyWhatsAppNumberCode = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenant(req);
+    const { code } = verifyNumberCodeDtoSchema.parse(req.body);
+    sendSuccess(res, await this.channelsService.verifyWhatsAppNumberCode(customerId, code));
+  };
+
+  activateWhatsAppNumber = async (req: Request, res: Response): Promise<void> => {
+    const customerId = requireTenant(req);
+    const { pin } = activateNumberDtoSchema.parse(req.body);
+    const status = await this.channelsService.activateWhatsAppNumber(customerId, pin, {
+      userId: req.user!.userId,
+      ipAddress: req.ip,
+      userAgent: req.get('user-agent') ?? undefined,
+    });
+    sendSuccess(res, status);
   };
 
   disconnectWhatsApp = async (req: Request, res: Response): Promise<void> => {

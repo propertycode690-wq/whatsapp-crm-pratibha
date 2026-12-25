@@ -227,6 +227,7 @@ export class WhatsAppDispatchService {
 
       const sent = await this.metaClient.sendWhatsAppMessage({
         phoneNumberId: creds.phoneNumberId,
+        messagingAccountId: creds.wabaId,
         accessToken: creds.accessToken,
         to: msg.conversation.externalContactId,
         type: msgType,
@@ -424,6 +425,7 @@ export class WhatsAppDispatchService {
       try {
         const sent = await this.metaClient.sendWhatsAppMessage({
           phoneNumberId: creds.phoneNumberId,
+          messagingAccountId: creds.wabaId,
           accessToken: creds.accessToken,
           to: normalizedPhone,
           type: params.type,

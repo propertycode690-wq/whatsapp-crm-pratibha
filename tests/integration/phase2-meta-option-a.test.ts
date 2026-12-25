@@ -272,6 +272,9 @@ describe('Phase 2 Meta Option A: WhatsApp Embedded Signup & FB/IG Lead Ads', () 
 
     await dispatch.dispatchQueuedMessage('msg-1');
 
+    expect(failingMeta.sendWhatsAppMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ messagingAccountId: 'waba-expired' })
+    );
     expect(mockDb.channelAccounts[0].status).toBe('disconnected');
     expect(mockDb.notifications).toHaveLength(1);
     expect(mockDb.notifications[0].targetRole).toBe('CUSTOMER_ADMIN');

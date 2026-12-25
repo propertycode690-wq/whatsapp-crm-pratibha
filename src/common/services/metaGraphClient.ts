@@ -3,6 +3,8 @@ import { getEnv, type AppEnv } from '../../config/env';
 
 export interface SendWhatsAppMessageParams {
   phoneNumberId: string;
+  /** WABA that pays for and owns the message; needed when the number belongs to several accounts. */
+  messagingAccountId?: string | null;
   accessToken: string;
   to: string;
   type: 'text' | 'image' | 'document' | 'template';
@@ -327,6 +329,11 @@ export class MetaGraphClient {
       };
     }
 
+    // Without this Meta picks an account itself and may bill, or reject, the wrong one
+    if (params.messagingAccountId) {
+      payload.messaging_account_id = params.messagingAccountId;
+    }
+
     const res = await this.requestJson<{ messages?: Array<{ id?: string }> }>(
       this.buildUrl(`/${params.phoneNumberId}/messages`),
       params.accessToken,
@@ -586,6 +593,64 @@ export class MetaGraphClient {
       { method: 'GET' }
     );
     return Array.isArray(res.data) ? res.data : [];
+  }
+
+  async getPhoneNumberRegistration(params: {
+    phoneNumberId: string;
+    accessToken: string;
+  }): Promise<MetaPhoneNumberSummary> {
+    return this.requestJson<MetaPhoneNumberSummary>(
+      this.buildUrl(
+        `/${params.phoneNumberId}?fields=id,display_phone_number,status,code_verification_status,is_on_biz_app`
+      ),
+      params.accessToken,
+      { method: 'GET' }
+    );
+  }
+
+  private async postPhoneNumberAction(
+    params: { phoneNumberId: string; accessToken: string },
+    action: 'request_code' | 'verify_code' | 'register',
+    body: Record<string, string>
+  ): Promise<void> {
+    const res = await this.requestJson<{ success?: boolean }>(
+      this.buildUrl(`/${params.phoneNumberId}/${action}`),
+      params.accessToken,
+      { method: 'POST', body: JSON.stringify(body) }
+    );
+    if (res.success === false) {
+      throw new MetaGraphError('Meta did not accept the request', 502);
+    }
+  }
+
+  async requestPhoneNumberCode(params: {
+    phoneNumberId: string;
+    accessToken: string;
+    method: 'SMS' | 'VOICE';
+  }): Promise<void> {
+    await this.postPhoneNumberAction(params, 'request_code', {
+      code_method: params.method,
+      language: 'en_US',
+    });
+  }
+
+  async verifyPhoneNumberCode(params: {
+    phoneNumberId: string;
+    accessToken: string;
+    code: string;
+  }): Promise<void> {
+    await this.postPhoneNumberAction(params, 'verify_code', { code: params.code });
+  }
+
+  async registerPhoneNumber(params: {
+    phoneNumberId: string;
+    accessToken: string;
+    pin: string;
+  }): Promise<void> {
+    await this.postPhoneNumberAction(params, 'register', {
+      messaging_product: 'whatsapp',
+      pin: params.pin,
+    });
   }
 
   async getWabaDetails(params: {
