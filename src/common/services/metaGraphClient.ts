@@ -616,7 +616,12 @@ export class MetaGraphClient {
     const res = await this.requestJson<{ success?: boolean }>(
       this.buildUrl(`/${params.phoneNumberId}/${action}`),
       params.accessToken,
-      { method: 'POST', body: JSON.stringify(body) }
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+        // Registering can take far longer than other calls, and cutting it off can leave it half done
+        ...(action === 'register' ? { signal: AbortSignal.timeout(120_000) } : {}),
+      }
     );
     if (res.success === false) {
       throw new MetaGraphError('Meta did not accept the request', 502);

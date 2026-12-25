@@ -31,6 +31,8 @@ let number: Record<string, unknown>;
 let failWith: Record<string, number>;
 let audits: unknown[];
 let connected: boolean;
+let timeOut: boolean;
+let testNo = 0;
 
 function buildApp() {
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -38,6 +40,7 @@ function buildApp() {
     if ((init?.method ?? 'GET') === 'GET') return json(number);
     const action = String(input).split('/').pop() ?? '';
     calls.push({ action, body: JSON.parse(String(init?.body)) });
+    if (timeOut) throw new DOMException('timed out', 'TimeoutError');
     if (failWith[action]) {
       return json({ error: { message: 'raw meta text', code: failWith[action] } }, 400);
     }
@@ -65,7 +68,8 @@ function buildApp() {
 function auth(role: 'CUSTOMER_ADMIN' | 'AGENT') {
   const token = signAccessToken(
     {
-      sub: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      // The activation rate limit is per user, so each test gets its own
+      sub: `bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb${testNo}`,
       customerId: CUST,
       role: ACTIVE_ROLES[role],
       dashboardTier: DASHBOARD_TIERS[role],
@@ -82,10 +86,12 @@ describe('Activating a connected WhatsApp number', () => {
     request(app).post(`${base}/${path}`).set('Authorization', auth(role)).send(body);
 
   beforeEach(() => {
+    testNo += 1;
     calls = [];
     audits = [];
     failWith = {};
     connected = true;
+    timeOut = false;
     number = {
       id: 'pn-1',
       display_phone_number: '+91 99999 99999',
@@ -129,6 +135,15 @@ describe('Activating a connected WhatsApp number', () => {
     const wrong = await post('activate', { pin: '000000' });
     expect(wrong.status).toBe(400);
     expect(JSON.stringify(wrong.body)).toContain('Wrong PIN');
+    expect(audits).toHaveLength(0);
+  });
+
+  it('asks the user to wait, not retry, when Meta does not answer in time', async () => {
+    timeOut = true;
+    const res = await post('activate', { pin: '482913' });
+    expect(res.status).toBe(400);
+    expect(JSON.stringify(res.body)).toContain('Wait a few minutes');
+    expect(calls).toHaveLength(1);
     expect(audits).toHaveLength(0);
   });
 

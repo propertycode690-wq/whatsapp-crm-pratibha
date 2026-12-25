@@ -96,6 +96,11 @@ const NUMBER_ACTIVATION_ERRORS: Record<number, string> = {
 };
 
 function toNumberActivationError(err: unknown): unknown {
+  if (err instanceof Error && err.name === 'TimeoutError') {
+    return new BadRequestError(
+      'Meta is taking longer than usual. Wait a few minutes, then reload this page to check before trying again.'
+    );
+  }
   if (!(err instanceof MetaGraphError)) return err;
   const known = err.metaCode ? NUMBER_ACTIVATION_ERRORS[err.metaCode] : undefined;
   return new BadRequestError(known ?? `Meta: ${err.userMessage || err.message}`);
