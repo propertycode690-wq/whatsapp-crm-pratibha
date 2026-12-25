@@ -159,6 +159,11 @@ export const updateExternalIntegrationDtoSchema = createExternalIntegrationDtoSc
 
 export const updateInstagramRuleDtoSchema = createInstagramRuleDtoSchema
   .partial()
+  // Without these, the create defaults leak into updates: disabling a DM rule reset it to comment-only.
+  .extend({
+    trigger: z.enum(['comment', 'dm', 'both']).optional(),
+    enabled: z.boolean().optional(),
+  })
   .strict()
   .refine((val) => Object.keys(val).length > 0, {
     message: 'At least one field must be provided to update Instagram rule',

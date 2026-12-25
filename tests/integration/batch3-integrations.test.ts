@@ -144,6 +144,8 @@ function createMockPrisma() {
         igRules.push(rule);
         return rule;
       },
+      update: async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) =>
+        Object.assign(igRules.find((r) => r.id === where.id)!, data),
       delete: async ({ where }: { where: { id: string } }) => ({ id: where.id }),
     },
     googleBusinessProfile: {
@@ -272,6 +274,22 @@ describe('Batch 3: AI Agent, Integrations, Google & Instagram', () => {
       .set('Authorization', `Bearer ${adminToken}`)
       .send({ keyword: 'PRICE', privateReply: 'Sent pricing to your DM!' });
     expect(igRes.status).toBe(201);
+
+    // A DM rule keeps its trigger when toggled, and stays off when another field changes
+    const dmRes = await request(app)
+      .post('/api/v1/instagram/comment-rules')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ keyword: 'DEMO', privateReply: 'Here is the demo.', publicReply: null, trigger: 'dm' });
+    expect(dmRes.status).toBe(201);
+    const patchRule = (body: Record<string, unknown>) =>
+      request(app)
+        .patch(`/api/v1/instagram/comment-rules/${dmRes.body.data.id}`)
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send(body);
+    const offRes = await patchRule({ enabled: false });
+    expect(offRes.body.data).toMatchObject({ enabled: false, trigger: 'dm' });
+    const bothRes = await patchRule({ trigger: 'both' });
+    expect(bothRes.body.data).toMatchObject({ enabled: false, trigger: 'both' });
 
     const gpRes = await request(app)
       .post('/api/v1/google-places/search')
