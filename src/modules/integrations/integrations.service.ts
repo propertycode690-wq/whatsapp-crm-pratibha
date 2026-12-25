@@ -874,7 +874,7 @@ export class IntegrationsService {
       client_id: appId,
       redirect_uri: redirectUri,
       state,
-      scope: 'pages_show_list,pages_read_engagement,leads_retrieval,pages_manage_metadata,business_management',
+      scope: 'pages_show_list,pages_read_engagement,leads_retrieval,pages_manage_ads,pages_manage_metadata,business_management',
       response_type: 'code',
     });
     return { url: `https://www.facebook.com/v21.0/dialog/oauth?${query.toString()}` };
@@ -2857,6 +2857,9 @@ export class IntegrationsService {
       });
       userAccessToken = exchanged.access_token;
       expiresInSeconds = exchanged.expires_in;
+    }
+    // Page tokens inherit the user token's lifetime, and the login popup returns a short-lived one.
+    if (userAccessToken) {
       try {
         const ll = await this.metaClient.exchangeLongLivedToken({ accessToken: userAccessToken });
         if (ll.access_token) {
