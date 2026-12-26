@@ -323,6 +323,7 @@ export class WhatsAppDispatchService {
       update: {
         lastMessagePreview: params.body.slice(0, 255),
         lastMessageAt: now,
+        deletedAt: null, // a new message brings a deleted chat back to the inbox
       },
       create: {
         customerId: params.customerId,

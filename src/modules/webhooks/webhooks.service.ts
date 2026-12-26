@@ -891,6 +891,7 @@ export class WebhooksService {
                 update: {
                   lastMessagePreview: extracted.bodyText.slice(0, 255),
                   lastMessageAt: eventTime,
+                  deletedAt: null, // a new message brings a deleted chat back to the inbox
                 },
                 create: {
                   customerId: channelAccount.customerId,
@@ -1054,7 +1055,7 @@ export class WebhooksService {
                             channel: 'WhatsApp',
                             externalContactId: threadPhone,
                           },
-                          select: { id: true, lastMessageAt: true },
+                          select: { id: true, lastMessageAt: true, deletedAt: true },
                         })
                       : null;
 
@@ -1073,6 +1074,10 @@ export class WebhooksService {
                       ? {
                           lastMessagePreview: extracted.bodyText.slice(0, 255),
                           lastMessageAt: eventTime,
+                          // Old history must not bring back a chat that was deleted after it
+                          ...(existingConv?.deletedAt && eventTime > existingConv.deletedAt
+                            ? { deletedAt: null }
+                            : {}),
                         }
                       : {},
                     create: {
@@ -1180,6 +1185,7 @@ export class WebhooksService {
                 lastInboundAt: now,
                 lastMessagePreview: bodyText.slice(0, 255),
                 lastMessageAt: now,
+                deletedAt: null, // a new message brings a deleted chat back to the inbox
                 ...(isOptOut ? { optedOut: true } : isOptIn ? { optedOut: false } : {}),
               },
               create: {
@@ -2039,6 +2045,7 @@ export class WebhooksService {
               lastInboundAt: now,
               lastMessageAt: now,
               lastMessagePreview: text.slice(0, 255),
+              deletedAt: null, // a new message brings a deleted chat back to the inbox
             },
             create: {
               customerId: channelAccount.customerId,
@@ -2110,6 +2117,7 @@ export class WebhooksService {
               lastMessageAt: now,
               lastMessagePreview: text.slice(0, 255),
               unreadCount: { increment: 1 },
+              deletedAt: null, // a new message brings a deleted chat back to the inbox
             },
             create: {
               customerId: channelAccount.customerId,

@@ -432,6 +432,19 @@ export class ConversationsService {
     });
 
     if (existing) {
+      if (existing.deletedAt) {
+        // Opening a chat again after it was deleted: show it in the inbox instead of a hidden one
+        const restored = await prisma.conversation.update({
+          where: { id: existing.id },
+          data: { deletedAt: null },
+          include: {
+            lead: { select: { id: true, name: true, phone: true, stage: true } },
+            assignedUser: { select: { id: true, name: true, email: true } },
+          },
+        });
+        realtimeEmitter.emitToTenant(customerId, 'conversation:updated', restored);
+        return { conversation: restored, contact, created: false };
+      }
       return { conversation: existing, contact, created: false };
     }
 
