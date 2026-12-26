@@ -5,6 +5,8 @@ import { getEnv, type AppEnv } from '../../config/env';
 import { createAuthenticateJwt } from '../../middleware/authenticateJwt';
 import { enforceTenantScope } from '../../middleware/enforceTenantScope';
 import { createRateLimiter } from '../../middleware/rateLimit';
+import { requireDashboardTiers } from '../../middleware/requireRoles';
+import { DASHBOARD_TIERS } from '../../common/constants/roles';
 import { ConversationsController } from './conversations.controller';
 import { ConversationsService } from './conversations.service';
 import { registerHandoverRoutes } from '../handover/handover.routes';
@@ -40,6 +42,11 @@ export function createConversationsRouter(
   router.post('/media', outboundMessageLimiter, asyncHandler(controller.uploadMedia));
   router.get('/media/:mediaId', asyncHandler(controller.getMedia));
   router.patch('/:id', asyncHandler(controller.update));
+  router.delete(
+    '/:id',
+    requireDashboardTiers(DASHBOARD_TIERS.SUPER_ADMIN, DASHBOARD_TIERS.CUSTOMER_ADMIN),
+    asyncHandler(controller.remove)
+  );
   router.get('/:id/messages', asyncHandler(controller.listMessages));
   router.post('/:id/messages', outboundMessageLimiter, asyncHandler(controller.sendMessage));
   registerHandoverRoutes(router, options.handoverService ?? new HandoverService(getPrismaClient));

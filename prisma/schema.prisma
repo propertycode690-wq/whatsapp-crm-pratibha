@@ -613,6 +613,7 @@ model Conversation {
   lastInboundAt      DateTime?
   lastMessagePreview String?     @db.VarChar(255)
   lastMessageAt      DateTime?
+  deletedAt          DateTime?
   createdAt          DateTime    @default(now())
   updatedAt          DateTime    @updatedAt
 
@@ -625,6 +626,7 @@ model Conversation {
   @@unique([customerId, channel, externalContactId])
   @@index([customerId, assignedTo, lastMessageAt])
   @@index([customerId, handoverStatus])
+  @@index([customerId, deletedAt])
 }
 
 model Message {

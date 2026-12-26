@@ -106,6 +106,7 @@ export class ConversationsService {
     actor: ConversationActorContext
   ): Prisma.ConversationWhereInput {
     const where: Prisma.ConversationWhereInput = {
+      deletedAt: null,
       ...(actor.tenantCustomerId ? { customerId: actor.tenantCustomerId } : {}),
       ...(query.channel ? { channel: query.channel } : {}),
       ...(query.assignedTo ? { assignedTo: query.assignedTo } : {}),
@@ -136,6 +137,7 @@ export class ConversationsService {
     const conv = await prisma.conversation.findFirst({
       where: {
         id,
+        deletedAt: null,
         ...(actor.role !== ACTIVE_ROLES.SUPER_ADMIN && actor.tenantCustomerId
           ? { customerId: actor.tenantCustomerId }
           : {}),
@@ -148,6 +150,44 @@ export class ConversationsService {
       throw new NotFoundError('Conversation not found');
     }
     return conv;
+  }
+
+  async softDelete(id: string, actor: ConversationActorContext) {
+    const prisma = this.getPrisma();
+    const existing = await this.findScopedConversation(id, actor);
+    const deletedAt = new Date();
+
+    const updated = await prisma.conversation.update({
+      where: { id: existing.id },
+      data: {
+        deletedAt,
+        unreadCount: 0,
+      },
+      select: {
+        id: true,
+        customerId: true,
+        deletedAt: true,
+      },
+    });
+
+    await prisma.auditLog
+      .create({
+        data: {
+          customerId: existing.customerId,
+          actorUserId: actor.userId,
+          action: 'CONVERSATION_SOFT_DELETE',
+          resourceType: 'Conversation',
+          resourceId: existing.id,
+          afterState: {
+            deletedAt: deletedAt.toISOString(),
+            channel: existing.channel,
+            externalContactId: existing.externalContactId,
+          },
+        },
+      })
+      .catch(() => {});
+
+    return updated;
   }
 
   async list(query: ListConversationsQuery, actor: ConversationActorContext) {

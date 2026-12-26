@@ -53,6 +53,13 @@ export class ConversationsController {
     sendSuccess(res, updated);
   };
 
+  remove = async (req: Request, res: Response): Promise<void> => {
+    const actor = getConversationActor(req);
+    const { id } = conversationIdParamsSchema.parse(req.params);
+    const deleted = await this.conversationsService.softDelete(id, actor);
+    sendSuccess(res, deleted);
+  };
+
   listMessages = async (req: Request, res: Response): Promise<void> => {
     const actor = getConversationActor(req);
     const { id } = conversationIdParamsSchema.parse(req.params);
