@@ -1923,7 +1923,17 @@ export class WebhooksService {
         channelType: 'Telegram',
         status: 'connected',
       },
-      select: { id: true, customerId: true },
+      select: {
+        id: true,
+        customerId: true,
+        customer: {
+          select: {
+            id: true,
+            status: true,
+            deletedAt: true,
+          },
+        },
+      },
     });
 
     if (!channelAccount) {
@@ -2024,74 +2034,96 @@ export class WebhooksService {
         const tgPhone = `tg:${chatId}`.slice(0, 32);
 
         if (/^\/start(\s|$|@)/i.test(text)) {
-          const userInfo = update.message.from ?? update.message.chat;
-          const fullName = [userInfo.first_name, userInfo.last_name].filter(Boolean).join(' ').trim();
-          const displayName = (
-            fullName ||
-            (userInfo.username ? `@${userInfo.username.replace(/^@/, '')}` : `Telegram User (${chatId})`)
-          ).slice(0, 191);
+          const customerMeta = (
+            channelAccount as { customer?: { status?: string; deletedAt?: Date | null } | null }
+          ).customer;
+          const isWorkspaceInactive =
+            customerMeta !== undefined &&
+            customerMeta !== null &&
+            (customerMeta.deletedAt !== null ||
+              (customerMeta.status !== undefined && customerMeta.status !== 'Active'));
 
-          await prisma.conversation.upsert({
-            where: {
-              customerId_channel_externalContactId: {
+          const startMatch = text.match(/^\/start(?:@[A-Za-z0-9_]+)?(?:\s+(\S+))?/i);
+          const startParam = startMatch?.[1]?.trim() ?? '';
+          let isInvalidOptInPayload = false;
+          if (/^optin_/i.test(startParam)) {
+            const payloadCustomerId = startParam.slice('optin_'.length);
+            const isValidUuid = z.string().uuid().safeParse(payloadCustomerId).success;
+            if (!isValidUuid || payloadCustomerId !== channelAccount.customerId) {
+              isInvalidOptInPayload = true;
+            }
+          }
+
+          if (!isWorkspaceInactive && !isInvalidOptInPayload) {
+            const userInfo = update.message.from ?? update.message.chat;
+            const fullName = [userInfo.first_name, userInfo.last_name].filter(Boolean).join(' ').trim();
+            const displayName = (
+              fullName ||
+              (userInfo.username ? `@${userInfo.username.replace(/^@/, '')}` : `Telegram User (${chatId})`)
+            ).slice(0, 191);
+
+            await prisma.conversation.upsert({
+              where: {
+                customerId_channel_externalContactId: {
+                  customerId: channelAccount.customerId,
+                  channel: 'Telegram',
+                  externalContactId: chatId,
+                },
+              },
+              update: {
+                channelAccountId: channelAccount.id,
+                optedOut: false,
+                lastInboundAt: now,
+                lastMessageAt: now,
+                lastMessagePreview: text.slice(0, 255),
+                deletedAt: null, // a new message brings a deleted chat back to the inbox
+              },
+              create: {
                 customerId: channelAccount.customerId,
+                channelAccountId: channelAccount.id,
                 channel: 'Telegram',
                 externalContactId: chatId,
-              },
-            },
-            update: {
-              channelAccountId: channelAccount.id,
-              optedOut: false,
-              lastInboundAt: now,
-              lastMessageAt: now,
-              lastMessagePreview: text.slice(0, 255),
-              deletedAt: null, // a new message brings a deleted chat back to the inbox
-            },
-            create: {
-              customerId: channelAccount.customerId,
-              channelAccountId: channelAccount.id,
-              channel: 'Telegram',
-              externalContactId: chatId,
-              optedOut: false,
-              lastInboundAt: now,
-              lastMessageAt: now,
-              lastMessagePreview: text.slice(0, 255),
-            },
-          });
-
-          const existingContact = await prisma.contact.findFirst({
-            where: {
-              customerId: channelAccount.customerId,
-              channel: 'Telegram',
-              phone: { in: [tgPhone, chatId] },
-              deletedAt: null,
-            },
-            select: { id: true },
-          });
-
-          if (existingContact) {
-            await prisma.contact.update({
-              where: { id: existingContact.id },
-              data: {
-                name: displayName,
-                consentStatus: 'Opted_In',
-                lastContactedAt: now,
+                optedOut: false,
+                lastInboundAt: now,
+                lastMessageAt: now,
+                lastMessagePreview: text.slice(0, 255),
               },
             });
-          } else {
-            await prisma.contact.create({
-              data: {
+
+            const existingContact = await prisma.contact.findFirst({
+              where: {
                 customerId: channelAccount.customerId,
                 channel: 'Telegram',
-                name: displayName,
-                phone: tgPhone,
-                source: 'Telegram',
-                consentStatus: 'Opted_In',
-                lastContactedAt: now,
+                phone: { in: [tgPhone, chatId] },
+                deletedAt: null,
               },
+              select: { id: true },
             });
+
+            if (existingContact) {
+              await prisma.contact.update({
+                where: { id: existingContact.id },
+                data: {
+                  name: displayName,
+                  consentStatus: 'Opted_In',
+                  lastContactedAt: now,
+                },
+              });
+            } else {
+              await prisma.contact.create({
+                data: {
+                  customerId: channelAccount.customerId,
+                  channel: 'Telegram',
+                  name: displayName,
+                  phone: tgPhone,
+                  source: 'Telegram',
+                  consentStatus: 'Opted_In',
+                  lastContactedAt: now,
+                },
+              });
+            }
+            action = 'subscribed';
           }
-          action = 'subscribed';
         } else if (/^\/stop(\s|$|@)/i.test(text)) {
           await markSubscriberOptedOut(chatId, text);
           action = 'opted_out';

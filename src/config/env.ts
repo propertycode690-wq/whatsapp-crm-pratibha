@@ -37,6 +37,7 @@ export const envSchema = z.object({
   WALLET_WEBHOOK_SECRET: z.string().trim().min(16).optional(),
   TELEGRAM_WEBHOOK_SECRET: z.string().trim().min(16).optional(),
   ENCRYPTION_KEY: z.string().trim().min(32).optional(),
+  INBOUND_SIGNATURE_TOLERANCE_SEC: z.coerce.number().int().min(30).max(3600).default(300),
   APP_PUBLIC_URL: z.string().trim().url().default('http://localhost:4000'),
   META_GRAPH_API_VERSION: z.string().trim().min(2).default(DEFAULT_META_GRAPH_API_VERSION),
   META_APP_ID: z.string().trim().min(4).optional(),

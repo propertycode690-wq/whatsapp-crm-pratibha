@@ -5,6 +5,7 @@ import type { PricingCategory, Prisma, PrismaClient } from '@prisma/client';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
 import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
 import { buildPaginationMeta } from '../../common/utils/pagination';
+import { buildSignatureHeaders } from '../../common/utils/requestSignature';
 import { getPrismaClient } from '../../config/database';
 import { enqueueAutomationJob, type AutomationRunJobData } from '../../queues';
 import { normalizePhoneE164 } from '../ingest/ingest.service';
@@ -839,10 +840,20 @@ export class AutomationsService {
           'Content-Type': 'application/json',
         };
         if (current.type === 'webhook' && typeof current.config?.secret === 'string' && current.config.secret) {
-          headers['X-WCRM-Signature'] = crypto
-            .createHmac('sha256', current.config.secret)
-            .update(bodyRaw)
-            .digest('hex');
+          // INT-2: timestamped HMAC-SHA256 over `${timestamp}.${body}`.
+          const signed = buildSignatureHeaders(current.config.secret, bodyRaw);
+          headers['X-WCRM-Timestamp'] = signed.timestamp;
+          if (current.config.signatureVersion === 'v1') {
+            headers['X-WCRM-Signature'] = signed.signature; // sha256=<hex>
+          } else {
+            // Legacy receivers keep working: bare hex of the body in X-WCRM-Signature.
+            // New receivers verify the additive X-WCRM-Signature-V1 header instead.
+            headers['X-WCRM-Signature'] = crypto
+              .createHmac('sha256', current.config.secret)
+              .update(bodyRaw)
+              .digest('hex');
+            headers['X-WCRM-Signature-V1'] = signed.signature;
+          }
         }
 
         try {

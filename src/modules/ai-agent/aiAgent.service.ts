@@ -3,10 +3,24 @@
 const pdfParse = require('pdf-parse/lib/pdf-parse') as (
   dataBuffer: Buffer
 ) => Promise<{ text?: string; numpages?: number }>;
+import crypto from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { z } from 'zod';
 import { ACTIVE_ROLES, type ActiveRole } from '../../common/constants/roles';
-import { BadRequestError, NotFoundError } from '../../common/errors/AppError';
+import { BadRequestError, ConflictError, NotFoundError } from '../../common/errors/AppError';
+import {
+  fetchPublicPage,
+  PageFetchError,
+  UnsafeUrlError,
+  type FetchPublicPageOptions,
+} from '../../common/utils/safePublicFetch';
+import {
+  chunkText,
+  extractReadableText,
+  hashContent,
+  normalizeSourceUrl,
+  WEBSITE_MIN_TEXT_CHARS,
+} from './websiteContent';
 import { TelegramBotClient } from '../../common/services/telegramBotClient';
 import { decryptSecret } from '../../common/utils/crypto';
 import { isWhatsAppUserId } from '../../common/utils/whatsappRecipient';
@@ -66,6 +80,22 @@ export interface InboundTelegramMessageHookPayload {
 }
 import type { AiChatMessage, AiProviderId } from './providers/aiProvider.interface';
 import { AiProviderRegistry } from './providers/aiProvider.registry';
+import {
+  aggregateUsage,
+  MAX_EVAL_CASES,
+  MAX_EVAL_CASES_PER_RUN,
+  MIN_REPRESENTATIVE_CASES,
+  monthBoundsUtc,
+  resolveDisclosure,
+  scoreEvalCase,
+  summarizeEvaluation,
+  TARGET_ACCURACY,
+  type EvalCase,
+  type EvalCaseResult,
+  type runEvaluationDtoSchema,
+  type saveEvalCasesDtoSchema,
+  type usageQuerySchema,
+} from './aiEvaluation';
 
 export const upsertAiAgentDtoSchema = z
   .object({
@@ -78,7 +108,15 @@ export const upsertAiAgentDtoSchema = z
     monthlySpendCapUsd: z.coerce.number().min(0).max(10000).optional(),
     providerApiKey: z.string().trim().min(8).max(512).optional(),
     systemInstructions: z.string().trim().max(4000).nullable().optional(),
-    settings: z.record(z.string(), z.unknown()).nullable().optional(),
+    // Partial settings object only: null/arrays/oversized payloads and the server-managed
+    // "evaluation" key are rejected instead of being silently dropped or overwriting stored data.
+    settings: z
+      .record(z.string(), z.unknown())
+      .refine((v) => !Object.prototype.hasOwnProperty.call(v, 'evaluation'), {
+        message: 'settings.evaluation is server-managed and cannot be set here',
+      })
+      .refine((v) => JSON.stringify(v).length <= 20_000, { message: 'settings payload is too large (max 20 KB)' })
+      .optional(),
   })
   .strict();
 
@@ -110,6 +148,15 @@ export const uploadPdfKnowledgeDtoSchema = z
     title: z.string().trim().min(2).max(191),
     type: knowledgeTypeEnum.default('document'),
     pdfBase64: z.string().trim().min(16).max(8_000_000),
+  })
+  .strict();
+
+export const ingestWebsiteKnowledgeDtoSchema = z
+  .object({
+    customerId: z.string().uuid().optional(),
+    url: z.string().trim().min(8).max(2048),
+    title: z.string().trim().min(2).max(191).optional(),
+    type: knowledgeTypeEnum.default('document'),
   })
   .strict();
 
@@ -194,6 +241,8 @@ export class AiAgentService {
       config: config
         ? {
             ...config,
+            settings: this.publicSettings(config.settings),
+            disclosure: resolveDisclosure(config.settings),
             monthlySpendCapUsd: Number(config.monthlySpendCapUsd),
             systemInstructions: config.systemInstructions || DEFAULT_SYSTEM_INSTRUCTIONS,
           }
@@ -207,6 +256,7 @@ export class AiAgentService {
             monthlySpendCapUsd: 50,
             systemInstructions: DEFAULT_SYSTEM_INSTRUCTIONS,
             settings: null,
+            disclosure: resolveDisclosure(null),
           },
       knowledgeItems,
       stats: {
@@ -215,9 +265,162 @@ export class AiAgentService {
     };
   }
 
+  /** Settings returned to clients: server-managed evaluation data is served by its own endpoint. */
+  private publicSettings(settings: unknown): Record<string, unknown> | null {
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return null;
+    const { evaluation: _evaluation, ...rest } = settings as Record<string, unknown>;
+    return rest;
+  }
+
+  private async readSettings(customerId: string): Promise<Record<string, unknown>> {
+    const prisma = this.getPrisma();
+    const row = await prisma.aiAgentConfig.findUnique({ where: { customerId }, select: { settings: true } });
+    const s = row?.settings;
+    return s && typeof s === 'object' && !Array.isArray(s) ? { ...(s as Record<string, unknown>) } : {};
+  }
+
+  /**
+   * Compare-and-swap update of AiAgentConfig.settings. The settings document is re-read and re-merged on
+   * every attempt and written only if the row's updatedAt is unchanged, so concurrent writers (a settings
+   * save racing an evaluation run) can never silently overwrite each other's keys. Retries a few times,
+   * then raises a 409 so the client can retry. Falls back to a plain upsert if the client has no updateMany.
+   */
+  private async mutateSettings<T extends object>(
+    customerId: string,
+    merge: (current: Record<string, unknown>) => Record<string, unknown>,
+    extra: { update?: Record<string, unknown>; create?: Record<string, unknown>; select?: T } = {}
+  ) {
+    const prisma = this.getPrisma();
+    const select = (extra.select ?? { id: true, settings: true, updatedAt: true }) as never;
+    const model = prisma.aiAgentConfig as unknown as {
+      updateMany?: unknown;
+      create?: unknown;
+    };
+    if (typeof model.updateMany !== 'function') {
+      const merged = merge(await this.readSettings(customerId)) as Prisma.InputJsonValue;
+      return prisma.aiAgentConfig.upsert({
+        where: { customerId },
+        update: { ...(extra.update ?? {}), settings: merged } as never,
+        create: { customerId, ...(extra.create ?? {}), settings: merged } as never,
+        select,
+      });
+    }
+
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const row = await prisma.aiAgentConfig.findUnique({
+        where: { customerId },
+        select: { settings: true, updatedAt: true },
+      });
+      const current =
+        row?.settings && typeof row.settings === 'object' && !Array.isArray(row.settings)
+          ? { ...(row.settings as Record<string, unknown>) }
+          : {};
+      const merged = merge(current) as Prisma.InputJsonValue;
+
+      if (!row) {
+        try {
+          if (typeof model.create === 'function') {
+            return await prisma.aiAgentConfig.create({
+              data: { customerId, ...(extra.create ?? {}), settings: merged } as never,
+              select,
+            });
+          }
+          return await prisma.aiAgentConfig.upsert({
+            where: { customerId },
+            update: { ...(extra.update ?? {}), settings: merged } as never,
+            create: { customerId, ...(extra.create ?? {}), settings: merged } as never,
+            select,
+          });
+        } catch (err) {
+          if ((err as { code?: string }).code === 'P2002') continue; // lost the create race: re-read
+          throw err;
+        }
+      }
+
+      const res = await prisma.aiAgentConfig.updateMany({
+        where: { customerId, updatedAt: row.updatedAt },
+        data: { ...(extra.update ?? {}), settings: merged } as never,
+      });
+      if (res.count === 1) {
+        return prisma.aiAgentConfig.findUniqueOrThrow({ where: { customerId }, select });
+      }
+      await new Promise((r) => setTimeout(r, 5 * (attempt + 1)));
+    }
+    throw new ConflictError('AI agent settings were modified concurrently. Please retry.');
+  }
+
+  /** Merge a server-managed patch into settings without touching the other keys. */
+  private async patchSettings(
+    customerId: string,
+    patch: (current: Record<string, unknown>) => Record<string, unknown>
+  ): Promise<void> {
+    await this.mutateSettings(customerId, (current) => ({ ...current, ...patch(current) }));
+  }
+
   async upsertConfig(dto: z.infer<typeof upsertAiAgentDtoSchema>, actor: AiActorContext) {
     const prisma = this.getPrisma();
     const customerId = this.resolveCustomerId(dto.customerId, actor);
+
+    // settings are merged key-by-key (clients send partial settings) and server-managed
+    // evaluation data can never be overwritten or dropped through this endpoint.
+    const baseUpdate = {
+      ...(dto.agentEnabled !== undefined ? { agentEnabled: dto.agentEnabled } : {}),
+      ...(dto.automationEnabled !== undefined ? { automationEnabled: dto.automationEnabled } : {}),
+      ...(dto.selectedProvider !== undefined ? { selectedProvider: dto.selectedProvider } : {}),
+      ...(dto.autoFallbackEnabled !== undefined ? { autoFallbackEnabled: dto.autoFallbackEnabled } : {}),
+      ...(dto.fallbackProvider !== undefined ? { fallbackProvider: dto.fallbackProvider } : {}),
+      ...(dto.monthlySpendCapUsd !== undefined
+        ? { monthlySpendCapUsd: dto.monthlySpendCapUsd.toFixed(4) }
+        : {}),
+      ...(dto.systemInstructions !== undefined ? { systemInstructions: dto.systemInstructions } : {}),
+    };
+
+    if (dto.settings !== undefined) {
+      const incoming = dto.settings as Record<string, unknown>;
+      const updatedCas = await this.mutateSettings(
+        customerId,
+        (current) => ({
+          ...current,
+          ...incoming,
+          ...(current.evaluation !== undefined ? { evaluation: current.evaluation } : {}),
+        }),
+        {
+          update: baseUpdate,
+          create: {
+            agentEnabled: dto.agentEnabled ?? false,
+            automationEnabled: dto.automationEnabled ?? false,
+            selectedProvider: dto.selectedProvider ?? 'chatgpt',
+            autoFallbackEnabled: dto.autoFallbackEnabled ?? true,
+            fallbackProvider: dto.fallbackProvider ?? null,
+            monthlySpendCapUsd: (dto.monthlySpendCapUsd ?? 50).toFixed(4),
+            systemInstructions: dto.systemInstructions ?? null,
+          },
+          select: {
+            id: true,
+            customerId: true,
+            agentEnabled: true,
+            automationEnabled: true,
+            selectedProvider: true,
+            autoFallbackEnabled: true,
+            fallbackProvider: true,
+            monthlySpendCapUsd: true,
+            systemInstructions: true,
+            settings: true,
+            updatedAt: true,
+          },
+        }
+      );
+      const u = updatedCas as unknown as {
+        settings: unknown;
+        monthlySpendCapUsd: unknown;
+      } & Record<string, unknown>;
+      return {
+        ...u,
+        settings: this.publicSettings(u.settings),
+        disclosure: resolveDisclosure(u.settings),
+        monthlySpendCapUsd: Number(u.monthlySpendCapUsd),
+      };
+    }
 
     const updated = await prisma.aiAgentConfig.upsert({
       where: { customerId },
@@ -235,7 +438,6 @@ export class AiAgentService {
         ...(dto.systemInstructions !== undefined
           ? { systemInstructions: dto.systemInstructions }
           : {}),
-        ...(dto.settings !== undefined ? { settings: dto.settings as Prisma.InputJsonValue } : {}),
       },
       create: {
         customerId,
@@ -246,7 +448,6 @@ export class AiAgentService {
         fallbackProvider: dto.fallbackProvider ?? null,
         monthlySpendCapUsd: (dto.monthlySpendCapUsd ?? 50).toFixed(4),
         systemInstructions: dto.systemInstructions ?? null,
-        ...(dto.settings !== undefined ? { settings: dto.settings as Prisma.InputJsonValue } : {}),
       },
       select: {
         id: true,
@@ -265,6 +466,8 @@ export class AiAgentService {
 
     return {
       ...updated,
+      settings: this.publicSettings(updated.settings),
+      disclosure: resolveDisclosure(updated.settings),
       monthlySpendCapUsd: Number(updated.monthlySpendCapUsd),
     };
   }
@@ -415,6 +618,116 @@ export class AiAgentService {
       },
       actor
     );
+  }
+
+  /** Overridable in tests; production uses the SSRF-safe public fetcher. */
+  websitePageFetcher: (url: string, options?: FetchPublicPageOptions) => ReturnType<typeof fetchPublicPage> =
+    fetchPublicPage;
+
+  /**
+   * AI-2: ingest one public, server-rendered HTML page into the tenant knowledge base.
+   * Long pages are split into several AiKnowledgeItem rows (same storage/retrieval as FAQ and PDF items).
+   * Re-ingesting an unchanged page is a no-op; a changed page replaces its earlier items (soft delete).
+   */
+  async ingestWebsiteKnowledge(
+    dto: z.infer<typeof ingestWebsiteKnowledgeDtoSchema>,
+    actor: AiActorContext
+  ) {
+    const prisma = this.getPrisma();
+    const customerId = this.resolveCustomerId(dto.customerId, actor);
+
+    let page: Awaited<ReturnType<typeof fetchPublicPage>>;
+    try {
+      page = await this.websitePageFetcher(dto.url);
+    } catch (err) {
+      if (err instanceof UnsafeUrlError || err instanceof PageFetchError) {
+        throw new BadRequestError(err.message);
+      }
+      throw new BadRequestError('The website could not be read');
+    }
+
+    const extracted = extractReadableText(page.html);
+    if (extracted.text.length < WEBSITE_MIN_TEXT_CHARS) {
+      throw new BadRequestError(
+        'No readable text was found on this page. JavaScript-rendered or login-protected websites are not supported.'
+      );
+    }
+
+    const sourceUrl = normalizeSourceUrl(page.finalUrl).slice(0, 2048);
+    const requestedUrl = normalizeSourceUrl(dto.url);
+    const contentHash = hashContent(extracted.text);
+    const { chunks, truncated } = chunkText(extracted.text);
+    const pageTitle = (dto.title || extracted.title || new URL(sourceUrl).hostname).slice(0, 150);
+
+    const existing = await prisma.aiKnowledgeItem.findMany({
+      where: {
+        customerId,
+        deletedAt: null,
+        sourceUrl: { in: Array.from(new Set([sourceUrl, requestedUrl])) },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const existingHash = existing
+      .map((e) => (e.sourceMeta as { contentHash?: string } | null)?.contentHash)
+      .find(Boolean);
+    if (existing.length > 0 && existingHash === contentHash) {
+      return {
+        duplicate: true as const,
+        refreshed: false as const,
+        sourceUrl,
+        title: pageTitle,
+        chunkCount: existing.length,
+        truncated,
+        items: existing,
+      };
+    }
+
+    const fetchedAt = new Date().toISOString();
+    const created = [] as Awaited<ReturnType<typeof prisma.aiKnowledgeItem.create>>[];
+    for (let i = 0; i < chunks.length; i += 1) {
+      const suffix = chunks.length > 1 ? ` (part ${i + 1}/${chunks.length})` : '';
+      created.push(
+        await prisma.aiKnowledgeItem.create({
+          data: {
+            customerId,
+            type: dto.type,
+            title: `${pageTitle}${suffix}`.slice(0, 191),
+            content: chunks[i]!,
+            sourceUrl,
+            sourceMeta: {
+              kind: 'website',
+              requestedUrl,
+              finalUrl: page.finalUrl,
+              fetchedAt,
+              httpStatus: page.status,
+              contentType: page.contentType,
+              redirects: page.redirects,
+              contentHash,
+              chunkIndex: i,
+              chunkCount: chunks.length,
+              charCount: extracted.text.length,
+              truncated: truncated || page.truncated,
+            } as Prisma.InputJsonValue,
+          },
+        })
+      );
+    }
+
+    // New items are stored first; only then are the superseded ones retired (soft delete, never destructive).
+    for (const old of existing) {
+      await prisma.aiKnowledgeItem.update({ where: { id: old.id }, data: { deletedAt: new Date() } });
+    }
+
+    return {
+      duplicate: false as const,
+      refreshed: existing.length > 0,
+      sourceUrl,
+      title: pageTitle,
+      chunkCount: created.length,
+      truncated: truncated || page.truncated,
+      items: created,
+    };
   }
 
   async deleteKnowledge(id: string, actor: AiActorContext) {
@@ -661,6 +974,175 @@ export class AiAgentService {
     };
   }
 
+  // -------------------------------------------------------------------------
+  // AI-5: evaluation dataset, scored runs and usage/cost reporting
+  // -------------------------------------------------------------------------
+  async getEvaluation(actor: AiActorContext, dtoCustomerId?: string) {
+    const customerId = this.resolveCustomerId(dtoCustomerId, actor);
+    const settings = await this.readSettings(customerId);
+    const evaluation = (settings.evaluation ?? {}) as { cases?: unknown; lastRun?: unknown };
+    return {
+      cases: Array.isArray(evaluation.cases) ? evaluation.cases : [],
+      lastRun: evaluation.lastRun ?? null,
+      limits: {
+        maxCases: MAX_EVAL_CASES,
+        maxCasesPerRun: MAX_EVAL_CASES_PER_RUN,
+        minRepresentativeCases: MIN_REPRESENTATIVE_CASES,
+        targetAccuracy: TARGET_ACCURACY,
+      },
+    };
+  }
+
+  async saveEvaluationCases(dto: z.infer<typeof saveEvalCasesDtoSchema>, actor: AiActorContext) {
+    const customerId = this.resolveCustomerId(dto.customerId, actor);
+    const used = new Set<string>();
+    const cases = dto.cases.map((c) => {
+      let id = c.id ?? crypto.randomUUID();
+      while (used.has(id)) id = crypto.randomUUID();
+      used.add(id);
+      return { ...c, id };
+    });
+    await this.patchSettings(customerId, (current) => ({
+      evaluation: { ...((current.evaluation ?? {}) as Record<string, unknown>), cases },
+    }));
+    return { cases };
+  }
+
+  async runEvaluation(dto: z.infer<typeof runEvaluationDtoSchema>, actor: AiActorContext) {
+    const customerId = this.resolveCustomerId(dto.customerId, actor);
+    const settings = await this.readSettings(customerId);
+    const previous = (settings.evaluation ?? {}) as { cases?: Array<EvalCase & { id?: string }> };
+    const cases = dto.cases ?? (Array.isArray(previous.cases) ? previous.cases : []);
+    if (cases.length === 0) {
+      throw new BadRequestError('No evaluation test cases configured. Add questions with expected answers first.');
+    }
+    if (cases.length > MAX_EVAL_CASES_PER_RUN) {
+      throw new BadRequestError(`A single evaluation run is limited to ${MAX_EVAL_CASES_PER_RUN} cases to control AI spend`);
+    }
+
+    const results: EvalCaseResult[] = [];
+    let halted: string | null = null;
+    for (let i = 0; i < cases.length; i += 1) {
+      const testCase = cases[i]!;
+      const base = { id: testCase.id ?? `case-${i + 1}`, question: testCase.question };
+      const empty = { reply: null, checks: [], promptTokens: 0, completionTokens: 0, costUsd: 0, score: 0 };
+      if (halted) {
+        results.push({ ...base, ...empty, status: 'skipped', error: halted });
+        continue;
+      }
+      try {
+        const res = await this.generateReplyForCustomer({
+          customerId,
+          userMessage: testCase.question,
+          ignoreEnabledFlag: true,
+        });
+        if (!res.generated) {
+          if (res.reason === 'AI_API_KEY_NOT_CONFIGURED') {
+            throw new BadRequestError('OpenAI API key is not configured in .env or workspace settings');
+          }
+          halted = 'AI monthly spend cap reached';
+          results.push({ ...base, ...empty, status: 'skipped', error: halted });
+          continue;
+        }
+        const scored = scoreEvalCase(testCase, res.reply, res.handoverNeeded);
+        results.push({
+          ...base,
+          status: scored.passed ? 'passed' : 'failed',
+          score: scored.score,
+          reply: res.reply.slice(0, 600),
+          checks: scored.checks,
+          promptTokens: res.promptTokens,
+          completionTokens: res.completionTokens,
+          costUsd: res.estimatedCostUsd,
+        });
+      } catch (err) {
+        if (err instanceof BadRequestError && /API key is not configured/.test(err.message)) throw err;
+        results.push({
+          ...base,
+          ...empty,
+          status: 'error',
+          error: err instanceof Error ? err.message.slice(0, 200) : 'Evaluation call failed',
+        });
+      }
+    }
+
+    const summary = summarizeEvaluation(results);
+    const run = { runId: crypto.randomUUID(), ranAt: new Date().toISOString(), summary, results };
+
+    // Re-read inside the CAS loop so a concurrent case save / settings save is preserved.
+    await this.patchSettings(customerId, (current) => ({
+      evaluation: { ...((current.evaluation ?? {}) as Record<string, unknown>), lastRun: run },
+    }));
+
+    const prisma = this.getPrisma();
+    if (typeof (prisma as unknown as { aiActivityLog?: unknown }).aiActivityLog === 'object') {
+      // Cost of every case is already logged as a PromptTest; this audit row carries no cost to avoid double counting.
+      await prisma.aiActivityLog
+        .create({
+          data: {
+            customerId,
+            conversationId: null,
+            provider: 'chatgpt',
+            activityType: 'EvaluationRun',
+            details: `Evaluation: ${summary.passed}/${summary.completed} passed | accuracy ${summary.accuracy === null ? 'n/a' : (summary.accuracy * 100).toFixed(1) + '%'} | target ${summary.targetStatus}`,
+            status: summary.errored > 0 || summary.skipped > 0 ? 'Partial' : 'Success',
+            tokenCostUsd: '0.0000',
+          },
+        })
+        .catch(() => {});
+    }
+    return run;
+  }
+
+  async getUsageReport(query: z.infer<typeof usageQuerySchema>, actor: AiActorContext) {
+    const prisma = this.getPrisma();
+    const customerId = this.resolveCustomerId(query.customerId, actor);
+    const { start, end, label } = monthBoundsUtc(query.month);
+    const [config, rows] = await Promise.all([
+      prisma.aiAgentConfig.findUnique({ where: { customerId }, select: { monthlySpendCapUsd: true } }),
+      prisma.aiActivityLog.findMany({
+        where: { customerId, createdAt: { gte: start, lt: end } },
+        select: { activityType: true, provider: true, details: true, status: true, tokenCostUsd: true, createdAt: true },
+        orderBy: { createdAt: 'asc' },
+        take: 20000,
+      }),
+    ]);
+
+    const usage = aggregateUsage(rows);
+    const capUsd = Number(config?.monthlySpendCapUsd ?? 50);
+    const capEnforced = capUsd > 0;
+    const isCurrentMonth = label === monthBoundsUtc().label;
+    return {
+      month: label,
+      provider: 'openai',
+      currency: 'USD',
+      cap: {
+        capUsd,
+        enforced: capEnforced,
+        spentUsd: usage.costUsd,
+        remainingUsd: capEnforced ? Number(Math.max(0, capUsd - usage.costUsd).toFixed(4)) : null,
+        percentUsed: capEnforced ? Number(Math.min(100, (usage.costUsd / capUsd) * 100).toFixed(1)) : null,
+        reached: isCurrentMonth && capEnforced && usage.costUsd >= capUsd,
+        note: capEnforced
+          ? 'AI replies pause for the rest of the UTC month once spend reaches the cap.'
+          : 'A cap of 0 means no spend limit is enforced.',
+      },
+      totals: {
+        requests: usage.requests,
+        promptTokens: usage.promptTokens,
+        completionTokens: usage.completionTokens,
+        totalTokens: usage.totalTokens,
+        costUsd: usage.costUsd,
+        averageCostPerRequestUsd: usage.averageCostPerRequestUsd,
+      },
+      byActivity: usage.byActivity,
+      byModel: usage.byModel,
+      byDay: usage.byDay,
+      basis:
+        'Token counts are the usage reported by OpenAI for each call. Cost is estimated per call at gpt-4o-mini list rates and rounded to 4 decimals; it is not an invoice.',
+    };
+  }
+
   async testPrompt(dto: z.infer<typeof testAiPromptDtoSchema>, actor: AiActorContext) {
     const customerId = this.resolveCustomerId(dto.customerId, actor);
     const res = await this.generateReplyForCustomer({
@@ -677,7 +1159,7 @@ export class AiAgentService {
       );
     }
 
-    return res;
+    return { ...res, disclosure: resolveDisclosure((await this.readSettings(customerId).catch(() => ({})))) };
   }
 
   /** Generates an AI reply while tracking repeated failures and honouring a concurrent human takeover. */

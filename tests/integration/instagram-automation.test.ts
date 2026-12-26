@@ -537,6 +537,35 @@ describe('Instagram Lead Ads ingestion', () => {
     expect(parseExplicitConsent('maybe')).toBeUndefined();
   });
 
+  it('forwards raw consent text and created_time when present and omits them when missing', async () => {
+    ingest.processInboundEvent.mockClear();
+    meta.fetchMetaLeadGenDetails.mockResolvedValue(
+      details({
+        created_time: '2026-12-20T09:30:00+0000',
+        field_data: [
+          ...details().field_data,
+          { name: 'whatsapp_opt_in', values: ['Yes, send me updates'] },
+        ],
+      })
+    );
+    await svc.processLeadGen({ pageId: 'page-A', leadgenId: 'lg-consent-1' });
+    expect(ingest.processInboundEvent.mock.calls[0]![0].dto.data).toMatchObject({
+      whatsappOptIn: true,
+      consentField: 'whatsapp_opt_in',
+      consentRawValue: 'Yes, send me updates',
+      consentText: 'whatsapp_opt_in: Yes, send me updates',
+      consentTimestamp: '2026-12-20T09:30:00.000Z',
+    });
+
+    ingest.processInboundEvent.mockClear();
+    meta.fetchMetaLeadGenDetails.mockResolvedValue(details({ created_time: undefined }));
+    await svc.processLeadGen({ pageId: 'page-A', leadgenId: 'lg-consent-2' });
+    const noConsentData = ingest.processInboundEvent.mock.calls[0]![0].dto.data;
+    expect(noConsentData.whatsappOptIn).toBeUndefined();
+    expect(noConsentData.consentText).toBeUndefined();
+    expect(noConsentData.consentTimestamp).toBeUndefined();
+  });
+
   it('auto-assigns newly created leads (balanced round-robin) unless disabled for the source', async () => {
     meta.fetchMetaLeadGenDetails.mockResolvedValue(details());
     await svc.processLeadGen({ pageId: 'page-A', leadgenId: 'lg-8' });

@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import express, { Router, type NextFunction, type Request, type Response } from 'express';
 import { DASHBOARD_TIERS } from '../../common/constants/roles';
 import { BadRequestError, UnauthorizedError } from '../../common/errors/AppError';
@@ -7,10 +8,12 @@ import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { createAuthenticateJwt } from '../../middleware/authenticateJwt';
 import { enforceTenantScope } from '../../middleware/enforceTenantScope';
+import { createRateLimiter } from '../../middleware/rateLimit';
 import { requireDashboardTiers } from '../../middleware/requireRoles';
 import {
   AiAgentService,
   createKnowledgeDtoSchema,
+  ingestWebsiteKnowledgeDtoSchema,
   knowledgeIdParamsSchema,
   knowledgeTypeEnum,
   testAiPromptDtoSchema,
@@ -18,6 +21,7 @@ import {
   uploadPdfKnowledgeDtoSchema,
   upsertAiAgentDtoSchema,
 } from './aiAgent.service';
+import { runEvaluationDtoSchema, saveEvalCasesDtoSchema, usageQuerySchema } from './aiEvaluation';
 
 function parseMultipartPdfPayload(contentType: string, bodyBuffer: Buffer) {
   const boundaryMatch = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType);
@@ -93,6 +97,12 @@ export function createAiAgentRouter(options: CreateAiAgentRouterOptions = {}): R
     enforceTenantScope()
   );
 
+  const actorOf = (req: Request) => ({
+    userId: req.user!.userId,
+    role: req.user!.role,
+    tenantCustomerId: req.tenantCustomerId ?? null,
+  });
+
   router.get(
     '/',
     asyncHandler(async (req, res) => {
@@ -146,6 +156,27 @@ export function createAiAgentRouter(options: CreateAiAgentRouterOptions = {}): R
         tenantCustomerId: req.tenantCustomerId ?? null,
       });
       sendSuccess(res, updated);
+    })
+  );
+
+  router.post(
+    '/knowledge/website',
+    createRateLimiter({
+      name: 'ai-knowledge-website',
+      windowMs: 60_000,
+      max: 10,
+      env,
+      keyGenerator: (req) => req.tenantCustomerId || req.user?.userId || req.ip || 'unknown',
+    }),
+    asyncHandler(async (req, res) => {
+      if (!req.user) throw new UnauthorizedError();
+      const dto = ingestWebsiteKnowledgeDtoSchema.parse(req.body);
+      const result = await service.ingestWebsiteKnowledge(dto, {
+        userId: req.user.userId,
+        role: req.user.role,
+        tenantCustomerId: req.tenantCustomerId ?? null,
+      });
+      sendSuccess(res, result, result.duplicate ? 200 : 201);
     })
   );
 
@@ -214,6 +245,49 @@ export function createAiAgentRouter(options: CreateAiAgentRouterOptions = {}): R
         tenantCustomerId: req.tenantCustomerId ?? null,
       });
       sendSuccess(res, logs);
+    })
+  );
+
+  router.get(
+    '/usage',
+    asyncHandler(async (req, res) => {
+      if (!req.user) throw new UnauthorizedError();
+      const query = usageQuerySchema.parse(req.query);
+      sendSuccess(res, await service.getUsageReport(query, actorOf(req)));
+    })
+  );
+
+  router.get(
+    '/evaluation',
+    asyncHandler(async (req, res) => {
+      if (!req.user) throw new UnauthorizedError();
+      const { customerId } = z.object({ customerId: z.string().uuid().optional() }).parse(req.query);
+      sendSuccess(res, await service.getEvaluation(actorOf(req), customerId));
+    })
+  );
+
+  router.put(
+    '/evaluation/cases',
+    asyncHandler(async (req, res) => {
+      if (!req.user) throw new UnauthorizedError();
+      const dto = saveEvalCasesDtoSchema.parse(req.body);
+      sendSuccess(res, await service.saveEvaluationCases(dto, actorOf(req)));
+    })
+  );
+
+  router.post(
+    '/evaluation/run',
+    createRateLimiter({
+      name: 'ai-evaluation-run',
+      windowMs: 60_000,
+      max: 5,
+      env,
+      keyGenerator: (req) => req.tenantCustomerId || req.user?.userId || req.ip || 'unknown',
+    }),
+    asyncHandler(async (req, res) => {
+      if (!req.user) throw new UnauthorizedError();
+      const dto = runEvaluationDtoSchema.parse(req.body ?? {});
+      sendSuccess(res, await service.runEvaluation(dto, actorOf(req)));
     })
   );
 

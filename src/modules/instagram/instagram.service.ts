@@ -418,20 +418,67 @@ export class InstagramService {
   // Instagram / Facebook Lead Ads
   // ---------------------------------------------------------------------------------------
 
-  /** Whether a Meta lead form captured an explicit WhatsApp opt-in answer. */
-  private detectConsent(
+  /** Extract explicit WhatsApp opt-in status and raw Meta Lead Ads consent evidence when present. */
+  private extractConsentEvidence(
     mappedData: Record<string, unknown>,
-    fieldData: Array<{ name: string; values: string[] }>
-  ): 'Opted_In' | 'Opted_Out' | undefined {
-    const mapped = parseExplicitConsent(mappedData.whatsappOptIn);
-    if (mapped) return mapped;
+    fieldData: Array<{ name: string; values: string[] }>,
+    createdTime?: string
+  ): {
+    status: 'Opted_In' | 'Opted_Out';
+    fieldName: string | null;
+    rawValue: string | null;
+    consentText: string | null;
+    consentTimestamp: string | null;
+  } | null {
+    const parsedTimestamp =
+      typeof createdTime === 'string' &&
+      createdTime.trim().length > 0 &&
+      !Number.isNaN(new Date(createdTime).getTime())
+        ? new Date(createdTime).toISOString()
+        : null;
+
+    const explicitConsentText =
+      typeof mappedData.consentText === 'string' && mappedData.consentText.trim().length > 0
+        ? mappedData.consentText.trim()
+        : null;
+
+    // Collect every explicit answer; when answers conflict an explicit opt-out always wins.
+    let firstOptIn: ReturnType<InstagramService['extractConsentEvidence']> = null;
     for (const f of fieldData) {
       if (/(opt[\s_-]?in|consent|whatsapp[\s_-]*(updates|messages|contact))/i.test(f.name)) {
-        const parsed = parseExplicitConsent(f.values?.[0]);
-        if (parsed) return parsed;
+        const rawValue = typeof f.values?.[0] === 'string' ? f.values[0].trim() : '';
+        const parsed = parseExplicitConsent(rawValue);
+        if (parsed) {
+          const fieldName = f.name.trim();
+          const evidence = {
+            status: parsed,
+            fieldName,
+            rawValue: rawValue || null,
+            consentText: explicitConsentText ?? (rawValue ? `${fieldName}: ${rawValue}` : null),
+            consentTimestamp: parsedTimestamp,
+          };
+          if (parsed === 'Opted_Out') return evidence;
+          if (!firstOptIn) firstOptIn = evidence;
+        }
       }
     }
-    return undefined;
+    if (firstOptIn) return firstOptIn;
+
+    const mapped = parseExplicitConsent(mappedData.whatsappOptIn);
+    if (mapped) {
+      return {
+        status: mapped,
+        fieldName: null,
+        rawValue:
+          typeof mappedData.whatsappOptIn === 'string' && mappedData.whatsappOptIn.trim()
+            ? mappedData.whatsappOptIn.trim()
+            : null,
+        consentText: explicitConsentText,
+        consentTimestamp: parsedTimestamp,
+      };
+    }
+
+    return null;
   }
 
   async processLeadGen(leadGen: {
@@ -512,9 +559,15 @@ export class InstagramService {
     const country = (typeof mapped.country === 'string' && mapped.country) || fieldMap.get('country') || null;
     const platform = String(details.platform || '').toLowerCase();
     const source = platform.includes('ig') || platform.includes('instagram') ? 'Instagram Lead Ads' : 'Facebook Lead Ads';
-    const consent = this.detectConsent(mapped, details.field_data ?? []);
+    const consentEvidence = this.extractConsentEvidence(
+      mapped,
+      details.field_data ?? [],
+      details.created_time
+    );
 
     const result = await this.ingestService.processInboundEvent({
+      // Trusted server-side marker: this payload was fetched from Meta's Graph API for a verified leadgen event.
+      consentSource: 'meta_lead_ads',
       customerId: target.customerId,
       leadSourceId: target.sourceId,
       dto: {
@@ -532,7 +585,17 @@ export class InstagramService {
           externalFormId: details.form_id ?? leadGen.formId ?? null,
           externalAdId: details.ad_id ?? leadGen.adId ?? null,
           platform: source,
-          ...(consent ? { whatsappOptIn: consent === 'Opted_In' } : {}),
+          ...(consentEvidence
+            ? {
+                whatsappOptIn: consentEvidence.status === 'Opted_In',
+                ...(consentEvidence.consentText ? { consentText: consentEvidence.consentText } : {}),
+                ...(consentEvidence.fieldName ? { consentField: consentEvidence.fieldName } : {}),
+                ...(consentEvidence.rawValue ? { consentRawValue: consentEvidence.rawValue } : {}),
+                ...(consentEvidence.consentTimestamp
+                  ? { consentTimestamp: consentEvidence.consentTimestamp }
+                  : {}),
+              }
+            : {}),
         },
       },
     });

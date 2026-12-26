@@ -9,7 +9,11 @@ import { getEnv, type AppEnv } from '../../config/env';
 import { createAuthenticateJwt } from '../../middleware/authenticateJwt';
 import { enforceTenantScope } from '../../middleware/enforceTenantScope';
 import { requireDashboardTiers } from '../../middleware/requireRoles';
-import { createWorkspaceApiKeyDtoSchema, IngestService } from '../ingest/ingest.service';
+import {
+  createWorkspaceApiKeyDtoSchema,
+  IngestService,
+  updateApiKeySigningDtoSchema,
+} from '../ingest/ingest.service';
 import { enqueueMetaAdsSyncJob } from '../../queues';
 import {
   assignIntegrationLicenseDtoSchema,
@@ -297,6 +301,13 @@ export function createExternalIntegrationsRouter(
     if (!actor.tenantCustomerId) throw new UnauthorizedError('Workspace context required');
     const { id } = uuidParamsSchema.parse(req.params);
     sendSuccess(res, await ingestService.regenerateApiKey(actor.tenantCustomerId, id), 201);
+  }));
+  router.put('/api-keys/:id/signing', asyncHandler(async (req, res) => {
+    const actor = getActor(req);
+    if (!actor.tenantCustomerId) throw new UnauthorizedError('Workspace context required');
+    const { id } = uuidParamsSchema.parse(req.params);
+    const dto = updateApiKeySigningDtoSchema.parse(req.body);
+    sendSuccess(res, await ingestService.updateApiKeySigning(actor.tenantCustomerId, id, dto));
   }));
   router.delete('/api-keys/:id', asyncHandler(async (req, res) => {
     const actor = getActor(req);

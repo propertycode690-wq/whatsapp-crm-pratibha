@@ -8,6 +8,7 @@ import { getEnv, type AppEnv } from '../../config/env';
 import {
   googleAdsLeadWebhookDtoSchema,
   inboundEventDtoSchema,
+  enforceInboundSignature,
   IngestService,
   publicLeadDtoSchema,
 } from './ingest.service';
@@ -55,6 +56,13 @@ export function createIngestRouter(options: CreateIngestRouterOptions = {}): Rou
         : undefined;
 
       const apiKey = await service.authenticateApiKey(headerKey || bearerKey);
+      // INT-2: optional (or required) HMAC over the exact raw request bytes.
+      enforceInboundSignature({
+        key: apiKey,
+        rawBody: (req as typeof req & { rawBody?: Buffer }).rawBody,
+        getHeader: (name) => req.get(name),
+        env,
+      });
       const idempotencyHeader = req.get('x-idempotency-key')?.trim();
       const rawBody =
         req.body && typeof req.body === 'object' && !Array.isArray(req.body)

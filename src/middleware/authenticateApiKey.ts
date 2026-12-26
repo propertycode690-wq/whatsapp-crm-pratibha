@@ -3,7 +3,8 @@ import type { PrismaClient } from '@prisma/client';
 import { ForbiddenError, SubscriptionExpiredError, UnauthorizedError } from '../common/errors/AppError';
 import { getPrismaClient } from '../config/database';
 import { isSubscriptionExpired } from '../modules/subscriptions/subscription.utils';
-import { hashApiKey } from '../modules/ingest/ingest.service';
+import { getEnv, type AppEnv } from '../config/env';
+import { enforceInboundSignature, hashApiKey } from '../modules/ingest/ingest.service';
 
 export interface ApiKeyContext {
   apiKeyId: string;
@@ -24,7 +25,10 @@ declare global {
  * Authenticates external client requests using a WorkspaceApiKey passed via `X-API-Key`
  * (or `Authorization: Bearer <key>` fallback), resolving the tenant `customerId` strictly from the DB.
  */
-export function createAuthenticateApiKey(getPrisma: () => PrismaClient = getPrismaClient) {
+export function createAuthenticateApiKey(
+  getPrisma: () => PrismaClient = getPrismaClient,
+  env: AppEnv = getEnv()
+) {
   return async (req: Request, _res: Response, next: NextFunction): Promise<void> => {
     try {
       const headerKey = req.get('x-api-key');
@@ -49,6 +53,8 @@ export function createAuthenticateApiKey(getPrisma: () => PrismaClient = getPris
           integrationId: true,
           keyPrefix: true,
           revokedAt: true,
+          signingSecretEncrypted: true,
+          signatureRequired: true,
         },
       });
 
@@ -82,6 +88,14 @@ export function createAuthenticateApiKey(getPrisma: () => PrismaClient = getPris
         next(new ForbiddenError('External integration license is inactive or revoked'));
         return;
       }
+
+      // INT-2: verified after tenant/license checks, before any state change.
+      enforceInboundSignature({
+        key: keyRecord,
+        rawBody: (req as Request & { rawBody?: Buffer }).rawBody,
+        getHeader: (name) => req.get(name),
+        env,
+      });
 
       await prisma.workspaceApiKey
         .update({

@@ -7,7 +7,13 @@ import {
   NotFoundError,
   UnauthorizedError,
 } from '../../common/errors/AppError';
-import { decryptSecret } from '../../common/utils/crypto';
+import { decryptSecret, encryptSecret } from '../../common/utils/crypto';
+import {
+  SIGNATURE_HEADER,
+  TIMESTAMP_HEADER,
+  generateSigningSecret,
+  verifyRequestSignature,
+} from '../../common/utils/requestSignature';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
 import { realtimeEmitter } from '../../realtime/socket';
@@ -37,6 +43,18 @@ export const createWorkspaceApiKeyDtoSchema = z
   .object({
     name: z.string().trim().min(2).max(128),
     integrationId: z.string().uuid().optional(),
+    /** INT-2: issue an HMAC signing secret together with the key. */
+    enableSigning: z.boolean().optional(),
+    /** INT-2: reject unsigned requests for this key (implies enableSigning). */
+    signatureRequired: z.boolean().optional(),
+  })
+  .strict();
+
+export const updateApiKeySigningDtoSchema = z
+  .object({
+    /** Issue a new signing secret (required the first time; invalidates the previous one). */
+    rotateSecret: z.boolean().optional(),
+    signatureRequired: z.boolean().optional(),
   })
   .strict();
 
@@ -95,6 +113,50 @@ export function hashApiKey(rawKey: string): string {
   return crypto.createHash('sha256').update(rawKey).digest('hex');
 }
 
+export interface SigningAwareKey {
+  signingSecretEncrypted?: string | null;
+  signatureRequired?: boolean | null;
+}
+
+/**
+ * INT-2 inbound HMAC enforcement for an already-authenticated API key.
+ * - signature headers present  -> always verified (never silently ignored)
+ * - signatureRequired and none -> 401
+ * - otherwise (legacy client)  -> allowed unchanged
+ * All failures return one generic message; secrets/signatures are never logged.
+ */
+export function enforceInboundSignature(params: {
+  key: SigningAwareKey;
+  rawBody: Buffer | string | undefined;
+  getHeader: (name: string) => string | undefined;
+  env: AppEnv;
+}): void {
+  const signature = params.getHeader(SIGNATURE_HEADER);
+  const timestamp = params.getHeader(TIMESTAMP_HEADER);
+  const provided = Boolean(signature?.trim() || timestamp?.trim());
+  const required = params.key.signatureRequired === true;
+  if (!provided && !required) return;
+
+  const invalid = () => new UnauthorizedError('Invalid or missing request signature');
+  if (!params.key.signingSecretEncrypted) throw invalid();
+
+  let secret: string;
+  try {
+    secret = decryptSecret(params.key.signingSecretEncrypted, params.env);
+  } catch {
+    throw invalid();
+  }
+
+  const result = verifyRequestSignature({
+    secret,
+    rawBody: params.rawBody,
+    timestampHeader: timestamp,
+    signatureHeader: signature,
+    toleranceSec: params.env.INBOUND_SIGNATURE_TOLERANCE_SEC,
+  });
+  if (!result.ok) throw invalid();
+}
+
 export function applyFieldMapping(
   rawData: Record<string, unknown>,
   mappings: unknown
@@ -129,7 +191,24 @@ export function parseExplicitConsent(value: unknown): 'Opted_In' | 'Opted_Out' |
   if (['no', 'n', 'false', '0', 'decline', 'declined', 'opt out', 'opted_out', 'unchecked', 'off'].includes(v)) {
     return 'Opted_Out';
   }
+  if (/^(yes|i agree|agree|accept|opt[\s_-]?in)\b/.test(v) && !/\b(not|no|never|decline)\b/.test(v)) {
+    return 'Opted_In';
+  }
+  if (/^(no|decline|opt[\s_-]?out)\b/.test(v)) {
+    return 'Opted_Out';
+  }
   return undefined;
+}
+
+/** Parses a source consent timestamp; invalid, pre-2000 or future (>5 min ahead) values yield null. */
+export function parseConsentTimestamp(value: unknown): Date | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const raw = value.trim().replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+  const d = new Date(raw);
+  const t = d.getTime();
+  if (Number.isNaN(t)) return null;
+  if (t < Date.UTC(2000, 0, 1) || t > Date.now() + 5 * 60 * 1000) return null;
+  return d;
 }
 
 export class IngestService {
@@ -172,6 +251,8 @@ export class IngestService {
     const rawSecret = `wcrm_live_${crypto.randomBytes(24).toString('hex')}`;
     const keyPrefix = rawSecret.slice(0, 18);
     const keyHash = hashApiKey(rawSecret);
+    const wantsSigning = dto.enableSigning === true || dto.signatureRequired === true;
+    const signingSecret = wantsSigning ? generateSigningSecret() : null;
 
     const record = await prisma.workspaceApiKey.create({
       data: {
@@ -180,6 +261,12 @@ export class IngestService {
         name: dto.name,
         keyPrefix,
         keyHash,
+        ...(signingSecret
+          ? {
+              signingSecretEncrypted: encryptSecret(signingSecret, this.env),
+              signatureRequired: dto.signatureRequired === true,
+            }
+          : {}),
       },
       select: {
         id: true,
@@ -190,17 +277,72 @@ export class IngestService {
         lastUsedAt: true,
         revokedAt: true,
         createdAt: true,
+        signingSecretEncrypted: true,
+        signatureRequired: true,
       },
     });
 
     const baseUrl = `${this.env.APP_PUBLIC_URL.replace(/\/+$/, '')}${this.env.API_PREFIX}`;
     return {
-      ...record,
+      ...this.publicKeyView(record),
       status: 'active' as const,
       apiKey: rawSecret,
+      ...(signingSecret ? { signingSecret } : {}),
       ingestUrl: `${baseUrl}/ingest/events`,
       externalContactsUrl: `${baseUrl}/external/contacts`,
     };
+  }
+
+  /** Strips the ciphertext; exposes only whether signing is enabled/required. */
+  private publicKeyView<T extends SigningAwareKey>(
+    key: T
+  ): Omit<T, 'signingSecretEncrypted'> & { signingEnabled: boolean; signatureRequired: boolean } {
+    const { signingSecretEncrypted, ...rest } = key;
+    return {
+      ...rest,
+      signingEnabled: Boolean(signingSecretEncrypted),
+      signatureRequired: key.signatureRequired === true,
+    };
+  }
+
+  async updateApiKeySigning(
+    customerId: string,
+    keyId: string,
+    dto: z.infer<typeof updateApiKeySigningDtoSchema>
+  ) {
+    const prisma = this.getPrisma();
+    const existing = await prisma.workspaceApiKey.findFirst({
+      where: { id: keyId, customerId },
+      select: { id: true, revokedAt: true, signingSecretEncrypted: true, signatureRequired: true },
+    });
+    if (!existing) throw new NotFoundError('API key not found');
+    if (existing.revokedAt) throw new BadRequestError('Cannot change signing for a revoked API key');
+
+    const issue = dto.rotateSecret === true || !existing.signingSecretEncrypted;
+    const nextRequired = dto.signatureRequired ?? existing.signatureRequired === true;
+    if (!issue && dto.signatureRequired === undefined) {
+      throw new BadRequestError('Nothing to update: set rotateSecret and/or signatureRequired');
+    }
+    if (!existing.signingSecretEncrypted && dto.rotateSecret !== true && dto.signatureRequired !== true) {
+      throw new BadRequestError('Signing is not enabled for this key; set rotateSecret to issue a secret');
+    }
+
+    const signingSecret = issue ? generateSigningSecret() : null;
+    const updated = await prisma.workspaceApiKey.update({
+      where: { id: existing.id },
+      data: {
+        ...(signingSecret ? { signingSecretEncrypted: encryptSecret(signingSecret, this.env) } : {}),
+        signatureRequired: nextRequired,
+      },
+      select: {
+        id: true,
+        name: true,
+        keyPrefix: true,
+        signingSecretEncrypted: true,
+        signatureRequired: true,
+      },
+    });
+    return { ...this.publicKeyView(updated), ...(signingSecret ? { signingSecret } : {}) };
   }
 
   async listApiKeys(customerId: string) {
@@ -216,6 +358,8 @@ export class IngestService {
         lastUsedAt: true,
         revokedAt: true,
         createdAt: true,
+        signingSecretEncrypted: true,
+        signatureRequired: true,
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -223,7 +367,7 @@ export class IngestService {
     const baseUrl = `${this.env.APP_PUBLIC_URL.replace(/\/+$/, '')}${this.env.API_PREFIX}`;
     return {
       keys: keys.map((k) => ({
-        ...k,
+        ...this.publicKeyView(k),
         status: k.revokedAt ? ('revoked' as const) : ('active' as const),
       })),
       ingestUrl: `${baseUrl}/ingest/events`,
@@ -259,7 +403,14 @@ export class IngestService {
     const prisma = this.getPrisma();
     const existing = await prisma.workspaceApiKey.findFirst({
       where: { id: keyId, customerId },
-      select: { id: true, name: true, integrationId: true, revokedAt: true },
+      select: {
+        id: true,
+        name: true,
+        integrationId: true,
+        revokedAt: true,
+        signingSecretEncrypted: true,
+        signatureRequired: true,
+      },
     });
     if (!existing) throw new NotFoundError('API key not found');
 
@@ -268,6 +419,8 @@ export class IngestService {
     const rawSecret = `wcrm_live_${crypto.randomBytes(24).toString('hex')}`;
     const keyPrefix = rawSecret.slice(0, 18);
     const keyHash = hashApiKey(rawSecret);
+    // Signing config carries over to the regenerated key, with a freshly issued secret.
+    const signingSecret = existing.signingSecretEncrypted ? generateSigningSecret() : null;
 
     const record = await prisma.$transaction(async (tx) => {
       if (!existing.revokedAt) {
@@ -283,6 +436,12 @@ export class IngestService {
           name: existing.name,
           keyPrefix,
           keyHash,
+          ...(signingSecret
+            ? {
+                signingSecretEncrypted: encryptSecret(signingSecret, this.env),
+                signatureRequired: existing.signatureRequired === true,
+              }
+            : {}),
         },
         select: {
           id: true,
@@ -293,15 +452,18 @@ export class IngestService {
           lastUsedAt: true,
           revokedAt: true,
           createdAt: true,
+          signingSecretEncrypted: true,
+          signatureRequired: true,
         },
       });
     });
 
     const baseUrl = `${this.env.APP_PUBLIC_URL.replace(/\/+$/, '')}${this.env.API_PREFIX}`;
     return {
-      ...record,
+      ...this.publicKeyView(record),
       status: 'active' as const,
       apiKey: rawSecret,
+      ...(signingSecret ? { signingSecret } : {}),
       ingestUrl: `${baseUrl}/ingest/events`,
       externalContactsUrl: `${baseUrl}/external/contacts`,
     };
@@ -346,6 +508,14 @@ export class IngestService {
     attribution?: LeadAttributionPayload;
     /** Explicit WhatsApp opt-in captured by the source (e.g. a lead-form consent question). Defaults to Opted_In (legacy). */
     consentStatus?: 'Opted_In' | 'Opted_Out';
+    /**
+     * Status to use when the source supplied NO explicit consent. Defaults to the legacy 'Opted_In'
+     * (public lead form / ad webhooks); evidence-based sources pass 'Consent_Pending' so consent is
+     * never assumed.
+     */
+    defaultConsent?: 'Opted_In' | 'Consent_Pending';
+    /** Explicit consent timestamp supplied by the lead source (null when missing so no timestamp is fabricated). */
+    consentDate?: Date | null;
   }) {
     const prisma = this.getPrisma();
     const normalizedPhone = normalizePhoneE164(params.phone);
@@ -357,14 +527,19 @@ export class IngestService {
       where: { customerId: params.customerId, phone: normalizedPhone, deletedAt: null },
     });
 
-    const resolvedConsent: 'Opted_In' | 'Opted_Out' = params.consentStatus ?? 'Opted_In';
+    const resolvedConsent: 'Opted_In' | 'Opted_Out' | 'Consent_Pending' =
+      params.consentStatus ?? params.defaultConsent ?? 'Opted_In';
 
     if (contact) {
       contact = await prisma.contact.update({
         where: { id: contact.id },
         data: {
           // An explicit opt-out is always honoured; an opt-in never overrides an earlier opt-out.
-          ...(resolvedConsent === 'Opted_Out' ? { consentStatus: 'Opted_Out' as const } : {}),
+          ...(resolvedConsent === 'Opted_Out'
+            ? { consentStatus: 'Opted_Out' as const }
+            : params.consentStatus === 'Opted_In' && contact.consentStatus === 'Consent_Pending'
+            ? { consentStatus: 'Opted_In' as const }
+            : {}),
           name: params.name || contact.name,
           ...(params.email ? { email: params.email } : {}),
           ...(params.companyName ? { companyName: params.companyName } : {}),
@@ -403,6 +578,7 @@ export class IngestService {
         source: params.source,
         stage: 'New',
         consentStatus: resolvedConsent,
+        ...(params.consentDate !== undefined ? { consentDate: params.consentDate } : {}),
         attribution: params.attribution,
       },
       'merge_preserve'
@@ -441,6 +617,11 @@ export class IngestService {
   }
 
   async processInboundEvent(params: {
+    /**
+     * Server-side trust marker (NOT part of the public DTO). Only the verified Meta Lead Ads pipeline
+     * sets this; it is the only caller allowed to record verified consent evidence/timestamps.
+     */
+    consentSource?: 'meta_lead_ads';
     customerId: string;
     integrationId?: string | null;
     leadSourceId?: string | null;
@@ -508,6 +689,28 @@ export class IngestService {
       .update(JSON.stringify(dto))
       .digest('hex');
 
+    const trustedConsent = params.consentSource === 'meta_lead_ads';
+    const explicitConsent = parseExplicitConsent(mapped.whatsappOptIn);
+    // Evidence fields from untrusted callers (authenticated external API clients) are ignored so they
+    // cannot forge verified Meta consent evidence.
+    const consentText =
+      trustedConsent && typeof mapped.consentText === 'string' && mapped.consentText.trim()
+        ? mapped.consentText.trim()
+        : null;
+    const consentField =
+      trustedConsent && typeof mapped.consentField === 'string' && mapped.consentField.trim()
+        ? mapped.consentField.trim()
+        : null;
+    const consentRawValue =
+      trustedConsent && typeof mapped.consentRawValue === 'string' && mapped.consentRawValue.trim()
+        ? mapped.consentRawValue.trim()
+        : null;
+    const consentTimestampRaw = mapped.consentTimestamp ?? mapped.consentDate;
+    const parsedConsentDate = trustedConsent ? parseConsentTimestamp(consentTimestampRaw) : null;
+    const hasConsentEvidence =
+      explicitConsent !== undefined ||
+      Boolean(consentText || consentField || consentRawValue || parsedConsentDate);
+
     try {
       const { contact, lead, leadCreated, dedupeAction } = await this.upsertContactAndLead({
         customerId,
@@ -520,7 +723,10 @@ export class IngestService {
         leadSourceId: params.leadSourceId ?? null,
         dateOfBirth: parsedDob,
         label: typeof mapped.label === 'string' ? mapped.label : null,
-        consentStatus: parseExplicitConsent(mapped.whatsappOptIn),
+        consentStatus: explicitConsent,
+        // No explicit consent => Consent_Pending and no consentDate (never assumed or fabricated).
+        defaultConsent: 'Consent_Pending',
+        consentDate: explicitConsent === 'Opted_In' ? parsedConsentDate : null,
         triggerLeadAutomation:
           dto.eventType === 'lead.created' || dto.eventType === 'customer.upsert',
         attribution: {
@@ -533,6 +739,21 @@ export class IngestService {
           externalAdId: typeof mapped.externalAdId === 'string' ? mapped.externalAdId : null,
           externalFormId: typeof mapped.externalFormId === 'string' ? mapped.externalFormId : null,
           platform: typeof mapped.platform === 'string' ? mapped.platform : null,
+          ...(hasConsentEvidence
+            ? {
+                rawMeta: {
+                  consentEvidence: {
+                    status: explicitConsent ?? null,
+                    fieldName: consentField,
+                    rawValue: consentRawValue,
+                    consentText,
+                    consentTimestamp: parsedConsentDate ? parsedConsentDate.toISOString() : null,
+                    verified: trustedConsent,
+                    source: sourceLabel,
+                  },
+                },
+              }
+            : {}),
         },
       });
 

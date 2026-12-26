@@ -262,4 +262,92 @@ describe('Telegram Webhook & Subscriber Opt-in - Phase 2', () => {
     expect(blockRes.body.data).toMatchObject({ received: true, duplicate: false, action: 'blocked', chatId: '555002' });
     expect(await channelsService.listTelegramSubscribers(TENANT_A)).toHaveLength(0);
   });
+
+  it('validates /start optin_<customerId> deep links and rejects malformed or cross-tenant payloads safely', async () => {
+    // 1. Cross-tenant optin_<TENANT_B> sent to Tenant A's bot must be ignored safely
+    const crossTenantRes = await request(app)
+      .post(`/api/v1/webhooks/telegram/${CHANNEL_A}`)
+      .set('X-Telegram-Bot-Api-Secret-Token', secretA)
+      .send({
+        update_id: 200,
+        message: {
+          message_id: 10,
+          text: `/start optin_${TENANT_B}`,
+          chat: { id: 666001, first_name: 'CrossTenant' },
+        },
+      });
+    expect(crossTenantRes.status).toBe(200);
+    expect(crossTenantRes.body.data).toMatchObject({ received: true, duplicate: false, action: 'ignored' });
+    expect(mock.contacts).toHaveLength(0);
+    expect(mock.conversations).toHaveLength(0);
+
+    // 2. Malformed optin_ payloads (empty and non-UUID) must be ignored safely
+    for (const [idx, badText] of ['/start optin_', '/start optin_not-a-uuid'].entries()) {
+      const badRes = await request(app)
+        .post(`/api/v1/webhooks/telegram/${CHANNEL_A}`)
+        .set('X-Telegram-Bot-Api-Secret-Token', secretA)
+        .send({
+          update_id: 201 + idx,
+          message: {
+            message_id: 11 + idx,
+            text: badText,
+            chat: { id: 666002, first_name: 'BadPayload' },
+          },
+        });
+      expect(badRes.status).toBe(200);
+      expect(badRes.body.data).toMatchObject({ received: true, duplicate: false, action: 'ignored' });
+    }
+    expect(mock.contacts).toHaveLength(0);
+    expect(mock.conversations).toHaveLength(0);
+
+    // 3. Valid /start optin_<TENANT_A> subscribes and maps chat to TENANT_A
+    const validRes = await request(app)
+      .post(`/api/v1/webhooks/telegram/${CHANNEL_A}`)
+      .set('X-Telegram-Bot-Api-Secret-Token', secretA)
+      .send({
+        update_id: 203,
+        message: {
+          message_id: 13,
+          text: `/start optin_${TENANT_A}`,
+          chat: { id: 666003, first_name: 'Anita', username: 'anita_tg' },
+        },
+      });
+    expect(validRes.status).toBe(200);
+    expect(validRes.body.data).toMatchObject({ received: true, duplicate: false, action: 'subscribed', chatId: '666003' });
+    expect(await channelsService.listTelegramSubscribers(TENANT_A)).toHaveLength(1);
+    expect(await channelsService.listTelegramSubscribers(TENANT_B)).toHaveLength(0);
+
+    // 4. Duplicate update_id is ignored idempotently
+    const dupRes = await request(app)
+      .post(`/api/v1/webhooks/telegram/${CHANNEL_A}`)
+      .set('X-Telegram-Bot-Api-Secret-Token', secretA)
+      .send({
+        update_id: 203,
+        message: {
+          message_id: 13,
+          text: `/start optin_${TENANT_A}`,
+          chat: { id: 666003, first_name: 'Anita', username: 'anita_tg' },
+        },
+      });
+    expect(dupRes.status).toBe(200);
+    expect(dupRes.body.data).toMatchObject({ received: true, duplicate: true, action: 'ignored' });
+
+    // 5. Repeated opt-in with new update_id updates existing Contact/Conversation without duplicates
+    const repeatRes = await request(app)
+      .post(`/api/v1/webhooks/telegram/${CHANNEL_A}`)
+      .set('X-Telegram-Bot-Api-Secret-Token', secretA)
+      .send({
+        update_id: 204,
+        message: {
+          message_id: 14,
+          text: `/start optin_${TENANT_A}`,
+          chat: { id: 666003, first_name: 'Anita', last_name: 'Sharma' },
+        },
+      });
+    expect(repeatRes.status).toBe(200);
+    expect(repeatRes.body.data).toMatchObject({ received: true, duplicate: false, action: 'subscribed' });
+    expect(mock.contacts).toHaveLength(1);
+    expect(mock.conversations).toHaveLength(1);
+    expect(mock.contacts[0]!.name).toBe('Anita Sharma');
+  });
 });

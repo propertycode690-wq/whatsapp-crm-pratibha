@@ -40,6 +40,7 @@ export interface UpsertSharedLeadInput {
   source: string;
   stage?: LeadStage;
   consentStatus?: ConsentStatus;
+  consentDate?: Date | null;
   nextFollowupAt?: Date | null;
   attribution?: LeadAttributionPayload;
 }
@@ -146,7 +147,19 @@ async function applyDuplicateRule(
   const nextAttributionMeta = mergeAttributionMeta(existing.attributionMeta, input);
   const attr = input.attribution || {};
   const shouldUpgradeConsent =
-    input.consentStatus === 'Opted_In' && existing.consentStatus !== 'Opted_In';
+    input.consentStatus === 'Opted_In' &&
+    existing.consentStatus !== 'Opted_In' &&
+    // Never silently re-opt-in a lead that opted out.
+    existing.consentStatus !== 'Opted_Out';
+  // An explicit opt-out is always honoured on an existing lead.
+  const shouldDowngradeConsent =
+    input.consentStatus === 'Opted_Out' && existing.consentStatus !== 'Opted_Out';
+  const resolvedConsentDate =
+    input.consentDate instanceof Date
+      ? input.consentDate
+      : input.consentDate === null
+      ? undefined
+      : new Date();
 
   if (strategy === 'update') {
     const updated = await prisma.lead.update({
@@ -158,8 +171,14 @@ async function applyDuplicateRule(
         ...(input.companyName ? { companyName: input.companyName } : {}),
         ...(input.country ? { country: input.country } : {}),
         ...(input.interestedCountry ? { interestedCountry: input.interestedCountry } : {}),
+        ...(shouldDowngradeConsent ? { consentStatus: 'Opted_Out' as const } : {}),
         ...(shouldUpgradeConsent
-          ? { consentStatus: 'Opted_In', consentDate: new Date() }
+          ? {
+              consentStatus: 'Opted_In',
+              ...(resolvedConsentDate ? { consentDate: resolvedConsentDate } : {}),
+            }
+          : !existing.consentDate && input.consentDate instanceof Date
+          ? { consentDate: input.consentDate }
           : {}),
         ...(input.nextFollowupAt !== undefined ? { nextFollowupAt: input.nextFollowupAt } : {}),
         externalLeadId: existing.externalLeadId ?? attr.externalLeadId ?? null,
@@ -183,7 +202,15 @@ async function applyDuplicateRule(
       companyName: existing.companyName ?? input.companyName ?? null,
       country: existing.country ?? input.country ?? null,
       interestedCountry: existing.interestedCountry ?? input.interestedCountry ?? null,
-      ...(shouldUpgradeConsent ? { consentStatus: 'Opted_In', consentDate: new Date() } : {}),
+      ...(shouldDowngradeConsent ? { consentStatus: 'Opted_Out' as const } : {}),
+      ...(shouldUpgradeConsent
+        ? {
+            consentStatus: 'Opted_In',
+            ...(resolvedConsentDate ? { consentDate: resolvedConsentDate } : {}),
+          }
+        : !existing.consentDate && input.consentDate instanceof Date
+        ? { consentDate: input.consentDate }
+        : {}),
       externalLeadId: existing.externalLeadId ?? attr.externalLeadId ?? null,
       externalCampaignId: existing.externalCampaignId ?? attr.externalCampaignId ?? null,
       externalCampaignName: existing.externalCampaignName ?? attr.externalCampaignName ?? null,
@@ -231,7 +258,13 @@ export async function upsertSharedLeadSafe(
         source: input.source,
         stage: input.stage ?? 'New',
         consentStatus: input.consentStatus ?? 'Consent_Pending',
-        ...(input.consentStatus === 'Opted_In' ? { consentDate: new Date() } : {}),
+        ...(input.consentDate instanceof Date
+          ? { consentDate: input.consentDate }
+          : input.consentDate === null
+          ? {}
+          : input.consentStatus === 'Opted_In'
+          ? { consentDate: new Date() }
+          : {}),
         ...(input.nextFollowupAt ? { nextFollowupAt: input.nextFollowupAt } : {}),
         externalLeadId: attr.externalLeadId ?? null,
         externalCampaignId: attr.externalCampaignId ?? null,

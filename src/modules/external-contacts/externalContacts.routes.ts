@@ -19,7 +19,7 @@ export function createExternalContactsRouter(
 ): Router {
   const env = options.env ?? getEnv();
   const service = options.externalContactsService ?? new ExternalContactsService(getPrismaClient);
-  const authenticateApiKey = createAuthenticateApiKey(() => service.getPrismaClientInstance());
+  const authenticateApiKey = createAuthenticateApiKey(() => service.getPrismaClientInstance(), env);
 
   const pushRateLimiter = createRateLimiter({
     name: 'external-contacts-push',

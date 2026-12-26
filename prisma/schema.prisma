@@ -1055,10 +1055,15 @@ model AiKnowledgeItem {
   createdAt  DateTime  @default(now())
   updatedAt  DateTime  @updatedAt
   deletedAt  DateTime?
+  /// AI-2: canonical public URL when the item was ingested from a website (null for FAQ/PDF items).
+  sourceUrl  String?   @db.VarChar(2048)
+  /// AI-2: ingestion metadata (fetchedAt, contentHash, chunkIndex/chunkCount, finalUrl, ...).
+  sourceMeta Json?
 
   customer Customer @relation(fields: [customerId], references: [id], onDelete: Restrict, onUpdate: Cascade)
 
   @@index([customerId, deletedAt])
+  @@index([customerId, sourceUrl])
 }
 
 model AiActivityLog {
@@ -1360,6 +1365,10 @@ model WorkspaceApiKey {
   lastUsedAt    DateTime?
   revokedAt     DateTime?
   createdAt     DateTime  @default(now())
+  /// INT-2: AES-GCM encrypted HMAC signing secret (never returned after issuance). Null = signing not enabled.
+  signingSecretEncrypted String?  @db.Text
+  /// INT-2: when true, unsigned requests for this key are rejected with 401.
+  signatureRequired      Boolean  @default(false)
 
   customer    Customer             @relation(fields: [customerId], references: [id], onDelete: Cascade, onUpdate: Cascade)
   integration ExternalIntegration? @relation(fields: [integrationId], references: [id], onDelete: SetNull, onUpdate: Cascade)

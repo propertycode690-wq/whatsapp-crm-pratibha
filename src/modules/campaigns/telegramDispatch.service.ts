@@ -7,6 +7,7 @@ import { decryptSecret } from '../../common/utils/crypto';
 import { sanitizeProviderErrorReason } from '../../common/utils/errorSanitizer';
 import { getPrismaClient } from '../../config/database';
 import { getEnv, type AppEnv } from '../../config/env';
+import { createLogger } from '../../config/logger';
 import { getRedisClient } from '../../config/redis';
 import { realtimeEmitter } from '../../realtime/socket';
 
@@ -32,17 +33,32 @@ export class TelegramRateLimiterError extends Error {
   }
 }
 
+/** The per-group window is exhausted (distinct from a Redis/infrastructure failure). */
+export class TelegramGroupRateLimitError extends TelegramRateLimiterError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TelegramGroupRateLimitError';
+  }
+}
+
 export interface TelegramDispatchOptions {
   claimLeaseMs?: number;
   maxAttempts?: number;
   baseRetryDelayMs?: number;
   globalRatePerSec?: number;
   perChatIntervalMs?: number;
+  perGroupRatePerMin?: number;
+  perGroupWindowMs?: number;
+  perGroupMaxWaitMs?: number;
   redisClient?: TelegramRateLimitRedis | null;
 }
 
 function normalizeTelegramChatId(raw: string): string {
   return raw.replace(/^tg:/i, '').trim();
+}
+
+export function isTelegramGroupChat(chatId: string): boolean {
+  return normalizeTelegramChatId(chatId).startsWith('-');
 }
 
 function sleep(ms: number): Promise<void> {
@@ -56,7 +72,11 @@ export class TelegramDispatchService {
   private readonly baseRetryDelayMs: number;
   private readonly globalRatePerSec: number;
   private readonly perChatIntervalMs: number;
+  private readonly perGroupRatePerMin: number;
+  private readonly perGroupWindowMs: number;
+  private readonly perGroupMaxWaitMs: number;
   private readonly injectedRedis?: TelegramRateLimitRedis | null;
+  private readonly logger: ReturnType<typeof createLogger>;
 
   constructor(
     private readonly getPrisma: () => PrismaClient = getPrismaClient,
@@ -64,6 +84,7 @@ export class TelegramDispatchService {
     private readonly telegramClient: TelegramBotClient = new TelegramBotClient(),
     options: TelegramDispatchOptions = {}
   ) {
+    this.logger = createLogger(env);
     this.claimLeaseMs = Math.max(1000, options.claimLeaseMs ?? 5 * 60 * 1000);
     this.maxAttempts = Math.max(1, options.maxAttempts ?? 3);
     this.baseRetryDelayMs = Math.max(
@@ -74,6 +95,12 @@ export class TelegramDispatchService {
     this.perChatIntervalMs = Math.max(
       0,
       options.perChatIntervalMs ?? (env.NODE_ENV === 'test' ? 5 : 1000)
+    );
+    this.perGroupRatePerMin = Math.min(20, Math.max(1, options.perGroupRatePerMin ?? 20));
+    this.perGroupWindowMs = Math.max(10, options.perGroupWindowMs ?? 60_000);
+    this.perGroupMaxWaitMs = Math.max(
+      0,
+      options.perGroupMaxWaitMs ?? (env.NODE_ENV === 'test' ? 50 : 5000)
     );
     this.injectedRedis = options.redisClient;
   }
@@ -108,8 +135,11 @@ export class TelegramDispatchService {
   private async acquireDistributedRateLimitSlot(
     redis: TelegramRateLimitRedis,
     channelAccountId: string,
-    chatId: string
+    chatId: string,
+    opts: { groupOnly?: boolean; groupMaxWaitMs?: number } = {}
   ): Promise<void> {
+    const groupOnly = opts.groupOnly === true;
+    const groupMaxWaitMs = opts.groupMaxWaitMs ?? this.perGroupMaxWaitMs;
     const cooldownKey = `tg:rl:cooldown:${channelAccountId}`;
     const chatKey = `tg:rl:chat:${channelAccountId}:${chatId}`;
     const globalKey = `tg:rl:global:${channelAccountId}`;
@@ -117,14 +147,14 @@ export class TelegramDispatchService {
 
     try {
       // 1. Respect shared 429 retry_after cooldown across all workers
-      for (let i = 0; i < maxSlotAttempts; i += 1) {
+      for (let i = 0; !groupOnly && i < maxSlotAttempts; i += 1) {
         const cooldownTtl = await redis.pttl(cooldownKey);
         if (cooldownTtl <= 0) break;
         await sleep(Math.min(cooldownTtl, this.env.NODE_ENV === 'test' ? 50 : 5000));
       }
 
       // 2. Distributed per-chat rate limit (~1000 ms between sends to same chat)
-      if (this.perChatIntervalMs > 0) {
+      if (!groupOnly && this.perChatIntervalMs > 0) {
         let chatAcquired = false;
         for (let i = 0; i < maxSlotAttempts; i += 1) {
           const res = await redis.set(chatKey, '1', 'PX', this.perChatIntervalMs, 'NX');
@@ -142,6 +172,40 @@ export class TelegramDispatchService {
           );
         }
       }
+
+      // 2b. Distributed per-group rate limit (max 20 messages/minute per Telegram group)
+      if (isTelegramGroupChat(chatId)) {
+        const groupKey = `tg:rl:group:${channelAccountId}:${normalizeTelegramChatId(chatId)}`;
+        let groupAcquired = false;
+        for (let i = 0; i < maxSlotAttempts; i += 1) {
+          const groupCount = await redis.incr(groupKey);
+          if (groupCount === 1) {
+            await redis.pexpire(groupKey, this.perGroupWindowMs);
+          }
+          if (groupCount <= this.perGroupRatePerMin) {
+            groupAcquired = true;
+            break;
+          }
+          let ttl = await redis.pttl(groupKey);
+          if (ttl < 0) {
+            await redis.pexpire(groupKey, this.perGroupWindowMs);
+            ttl = this.perGroupWindowMs;
+          }
+          if (ttl > groupMaxWaitMs) {
+            throw new TelegramGroupRateLimitError(
+              `Per-group rate limit exceeded (${this.perGroupRatePerMin}/min) for group ${chatId}`
+            );
+          }
+          await sleep(Math.max(1, ttl));
+        }
+        if (!groupAcquired) {
+          throw new TelegramGroupRateLimitError(
+            `Per-group rate limit wait exceeded for group ${chatId}`
+          );
+        }
+      }
+
+      if (groupOnly) return;
 
       // 3. Distributed global bot rate limit (default 25 msg/sec, max 30 msg/sec)
       let globalAcquired = false;
@@ -450,7 +514,10 @@ export class TelegramDispatchService {
 
       for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
         try {
-          await this.acquireDistributedRateLimitSlot(redis, channelAccount.id, chatId);
+          // Campaigns wait out a full group window (21st+ message is delayed, not dropped/aborted).
+          await this.acquireDistributedRateLimitSlot(redis, channelAccount.id, chatId, {
+            groupMaxWaitMs: Math.max(this.perGroupMaxWaitMs, this.perGroupWindowMs),
+          });
         } catch (rlErr) {
           // Release claim safely and fail dispatch without falling back to unrestricted local sends
           await prisma.campaignRecipient
@@ -590,22 +657,40 @@ export class TelegramDispatchService {
     }
 
     const botToken = decryptSecret(account.botTokenEncrypted, this.env);
+    const chatId = normalizeTelegramChatId(conv.externalContactId);
+
+    // Only Telegram GROUP chats are rate limited on the 1:1/Inbox/AI path (20 msg/min per group).
+    // Private chats are never throttled or sent through Redis here. Redis infrastructure failures
+    // fail OPEN for these interactive messages (logged); only an exhausted group window defers.
+    if (isTelegramGroupChat(chatId)) {
+      try {
+        const redisClient =
+          this.injectedRedis !== undefined
+            ? this.injectedRedis
+            : (getRedisClient(this.env) as TelegramRateLimitRedis | null);
+        if (redisClient) {
+          if (redisClient.status === 'wait' && typeof redisClient.connect === 'function') {
+            await redisClient.connect();
+          }
+          await this.acquireDistributedRateLimitSlot(redisClient, account.id, chatId, {
+            groupOnly: true,
+          });
+        }
+      } catch (rlErr) {
+        if (rlErr instanceof TelegramGroupRateLimitError) {
+          // Defer: the message was NOT sent and stays pending, so the queue retry cannot duplicate it.
+          throw rlErr;
+        }
+        this.logger.warn(
+          { err: rlErr instanceof Error ? rlErr.message : String(rlErr), messageId },
+          'Telegram group limiter unavailable; sending without group throttle'
+        );
+      }
+    }
+
+    let sent: Awaited<ReturnType<TelegramBotClient['sendMessage']>>;
     try {
-      const sent = await this.telegramClient.sendMessage(
-        botToken,
-        conv.externalContactId,
-        message.body
-      );
-      const updatedMsg = await prisma.message.update({
-        where: { id: message.id },
-        data: {
-          status: 'sent',
-          externalMessageId: `tg-out:${account.id}:${sent.messageId}`,
-          providerTimestamp: new Date(),
-          errorReason: null,
-        },
-      });
-      realtimeEmitter.emitToTenant(conv.customerId, 'conversation:message', updatedMsg);
+      sent = await this.telegramClient.sendMessage(botToken, conv.externalContactId, message.body);
     } catch (err) {
       const reason = sanitizeProviderErrorReason(
         err,
@@ -625,6 +710,26 @@ export class TelegramDispatchService {
       });
       realtimeEmitter.emitToTenant(conv.customerId, 'conversation:message', failedMsg);
       throw err;
+    }
+
+    // The message IS delivered now. Persist state; a persistence failure must never trigger a re-send.
+    try {
+      const updatedMsg = await prisma.message.update({
+        where: { id: message.id },
+        data: {
+          status: 'sent',
+          externalMessageId: `tg-out:${account.id}:${sent.messageId}`,
+          providerTimestamp: new Date(),
+          errorReason: null,
+        },
+      });
+      realtimeEmitter.emitToTenant(conv.customerId, 'conversation:message', updatedMsg);
+    } catch (persistErr) {
+      // Do NOT mark failed or rethrow: the message was delivered and a retry would duplicate it.
+      this.logger.error(
+        { err: persistErr instanceof Error ? persistErr.message : String(persistErr), messageId },
+        'Telegram message delivered but status persistence failed'
+      );
     }
   }
 }
